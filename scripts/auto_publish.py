@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -51,12 +52,6 @@ def atomic_json(path, value):
         temporary = Path(output.name)
     temporary.chmod(0o600)
     os.replace(temporary, path)
-
-
-def fingerprint(entries, mutable):
-    rows = [(name, mode, hashlib.sha256(data).hexdigest())
-            for name, (mode, data) in sorted(entries.items()) if name not in mutable]
-    return hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode()).hexdigest()
 
 
 def translate(content, original, reviewed):
@@ -120,10 +115,20 @@ class Publisher:
 
     def preflight(self, source=None):
         source = source or oid(self.repo, 'HEAD')
+        # Policy is installed outside the source tree. A merge or branch rename
+        # must not remove a freeze, and shared stable ancestors must stay usable.
+        freeze = self.config['freeze']
+        commits, blobs = freeze['commits'], freeze['blobs']
+        if (not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', freeze['version'])
+                or not isinstance(freeze['branches'], list) or not freeze['branches']
+                or not all(isinstance(ids, list) and ids and all(re.fullmatch('[0-9a-f]{40}', x) for x in ids)
+                           for ids in (commits, blobs))):
+            raise Stopped('Invalid local freeze policy.')
+        branch = git(self.repo, 'rev-parse', '--symbolic-full-name', 'HEAD').decode().strip()
         version = tomllib.loads(git(self.repo, 'show', source + ':Cargo.toml').decode())['package']['version']
-        if version != self.config['accepted']['version']:
-            label = version if isinstance(version, str) and all(c in '0123456789.' for c in version) else '(unsupported)'
-            raise Stopped('Version ' + label + ' is not accepted. No source was uploaded.')
+        if (branch in freeze['branches'] or re.split(r'[-+]', version, 1)[0] == freeze['version']
+                or not set(commits).isdisjoint(git(self.repo, 'rev-list', source).decode().splitlines())):
+            raise Stopped('This development line is frozen. No source was uploaded.')
         return source
 
     def export(self, source, folder):
@@ -134,6 +139,8 @@ class Publisher:
             info, raw_name = row.split(b'\t', 1)
             mode, kind, blob = info.decode().split()
             name = raw_name.decode()
+            if blob in self.config['freeze']['blobs']:
+                raise Stopped('Snapshot contains a frozen upgrade file. No source was uploaded.')
             if name in self.config['omit']:
                 continue
             if mode not in {'100644', '100755'} or kind != 'blob':
@@ -153,8 +160,6 @@ class Publisher:
             if name in entries and entries[name] != ('100644', expected):
                 raise Stopped('Publication controls differ from the reviewed configuration.')
             entries[name] = ('100644', expected)
-        if fingerprint(entries, self.config['mutable']) != self.config['accepted']['product_sha256']:
-            raise Stopped('Product files differ from the accepted baseline. No source was uploaded.')
         for name, (mode, content) in entries.items():
             path = folder / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -209,7 +214,7 @@ class Publisher:
                 git(transport, 'fetch', '--no-tags', str(folder / 'parent.bundle'), PUBLIC + ':' + PUBLIC)
                 policy = json.loads(self.policy.read_text())
                 # Newly created private commit IDs must not become public provenance.
-                private_ids = git(self.repo, 'rev-list', source, '--not', parent).decode().splitlines()
+                private_ids = git(self.repo, 'rev-list', '--all', source, '--not', parent).decode().splitlines()
                 policy['identifiers'] = sorted(set(policy.get('identifiers', []) + private_ids))
                 local_policy = folder / 'private-policy.json'
                 local_policy.write_text(json.dumps(policy))
@@ -336,7 +341,7 @@ def main():
         return 0
     except Stopped as error:
         print('Publication stopped: ' + str(error), file=sys.stderr)
-    except (OSError, ValueError, KeyError, UnicodeError, subprocess.SubprocessError):
+    except (OSError, TypeError, ValueError, KeyError, UnicodeError, subprocess.SubprocessError):
         print('Publication failed; inspect the local configuration or retained receipt.', file=sys.stderr)
     return 1
 

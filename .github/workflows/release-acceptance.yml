@@ -1,0 +1,81 @@
+name: Accept release draft
+on:
+  workflow_dispatch:
+    inputs:
+      mac_sha256:
+        description: SHA-256 of the verified macOS archive
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  accept-draft:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: write # GitHub requires push access to read draft assets.
+    steps:
+      - name: Fetch the draft and the preceding stable package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED: ${{ inputs.mac_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          previous=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
+          cd "$RUNNER_TEMP"
+          download() {
+            local tag="$1" dest="$2" archive="kdbx-ai-${1#v}-macos-arm64.tar.gz"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            gh release download "$tag" --dir "$dest" --pattern "$archive" --pattern "$archive.sha256"
+            (cd "$dest" && shasum -a 256 -c "$archive.sha256")
+          }
+          download "$GITHUB_REF_NAME" candidate
+          printf '%s  %s\n' "$EXPECTED" "candidate/kdbx-ai-${GITHUB_REF_NAME#v}-macos-arm64.tar.gz" | shasum -a 256 -c -
+          if [[ -n "$previous" ]]; then
+            download "$previous" baseline
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the tagged package and select the upgrade path
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tar -xzf candidate/*.tar.gz -C candidate
+          candidate=(candidate/kdbx-ai-*-macos-arm64)
+          "${candidate[0]}/kda" verify "${candidate[0]}"
+          test "$(jq -r .commit candidate/*/release.json)" = "$GITHUB_SHA"
+          test "v$(jq -r .version candidate/*/release.json)" = "$GITHUB_REF_NAME"
+          if [[ -d baseline ]]; then
+            tar -xzf baseline/*.tar.gz -C baseline
+          else
+            # First public release: exercise installation and same-package update.
+            cp -R candidate baseline
+          fi
+      - name: Exercise installation, resume, multi-vault unlock and upgrade
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fixtures"
+          "$RUNNER_TEMP/fixtures/bin/pip" install -q pykeepass==4.2.0
+          "$RUNNER_TEMP/fixtures/bin/python" tests/create_release_vaults.py
+          sudo chown root:wheel /usr/local/bin
+          sudo chmod 755 /usr/local/bin
+          keychain="$RUNNER_TEMP/acceptance.keychain-db"
+          security create-keychain -p synthetic-keychain "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p synthetic-keychain "$keychain"
+          security default-keychain -d user -s "$keychain"
+          security list-keychains -d user -s "$keychain"
+          args=(--output build/acceptance-recording)
+          if [[ "$(jq -r .native_version "$RUNNER_TEMP"/baseline/*/release.json)" != "$(jq -r .native_version "$RUNNER_TEMP"/candidate/*/release.json)" ]]; then
+            args+=(--expect-core-change)
+          fi
+          python3 tests/smoke_rust_macos.py --package "$RUNNER_TEMP"/baseline/kdbx-ai-*-macos-arm64 \
+            --update-archive "$RUNNER_TEMP"/candidate/*.tar.gz \
+            --existing-vault "$RUNNER_TEMP/existing vault.kdbx" --second-vault "$RUNNER_TEMP/work vault.kdbx" "${args[@]}"
+          test "v$(jq -r .updated_version build/acceptance-recording/verified.json)" = "$GITHUB_REF_NAME"

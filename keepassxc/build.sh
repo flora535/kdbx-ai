@@ -5,23 +5,19 @@ project="$(cd "$(dirname "$0")/.." && pwd)"
 build="$project/build"
 sources="$build/sources"
 platform="$(uname -s)"
-case "$platform" in
-    Darwin)
-        default_jobs="$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN)"
-        default_qt="$(brew --prefix qt@5 2>/dev/null || true)"
-        ;;
-    Linux)
-        default_jobs="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf 2)"
-        # Ubuntu 24.04 provides Qt 5 through qtbase5-dev; let CMake find it.
-        default_qt=""
-        ;;
-    *)
-        default_jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf 2)"
-        default_qt=""
-        ;;
-esac
-jobs="${KDBX_BUILD_JOBS:-$default_jobs}"
-qt="${QT5_PREFIX:-$default_qt}"
+lock="$project/keepassxc/upstream.json"
+read_lock() {
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$lock" "$1"
+}
+version=$(read_lock version)
+digest=$(read_lock sha256)
+[[ "$version" =~ ^2\.(7|8)\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
+if [[ "$version" == 2.7.* ]]; then
+    qt="${QT5_PREFIX:-}"
+else
+    qt="${QT6_PREFIX:-}"
+fi
+jobs="${KDBX_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN || printf 2)}"
 target="$build/keepassxc"
 test_unlock=OFF
 if [[ "${1:-}" == "--test" ]]; then
@@ -60,7 +56,29 @@ fetch() {
     fi
 }
 
-if [[ "$platform" == Darwin && "$test_unlock" == OFF && -z "${QT5_PREFIX:-}" ]]; then
+if [[ "$platform" == Darwin && -z "$qt" && "$version" == 2.8.* ]]; then
+    qt_source="$sources/qtbase-everywhere-src-6.11.3"
+    qt_archive="$qt_source.tar.xz"
+    qt_build="$build/qtbase-6.11.3-static"
+    qt="$qt_build/install"
+    if [[ ! -f "$qt/lib/libQt6Widgets.a" ]]; then
+        fetch "https://download.qt.io/archive/qt/6.11/6.11.3/submodules/${qt_archive##*/}" \
+            "$qt_archive" 46de0710b594945a5d446ae44354daa386141c6903c53781b2ca547bc62f8f8f
+        if [[ ! -f "$qt_source/configure" ]]; then tar -xf "$qt_archive" -C "$sources"; fi
+        mkdir -p "$qt_build"
+        (
+            cd "$qt_build"
+            "$qt_source/configure" -prefix "$qt" -opensource -confirm-license -static -release \
+                -no-framework -nomake examples -nomake tests -no-opengl -no-dbus -no-openssl \
+                -no-icu -no-feature-sql -no-feature-network -qt-pcre -qt-libpng -qt-libjpeg \
+                -qt-freetype -qt-harfbuzz -- -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+            cmake --build . --parallel "$jobs"
+            cmake --install .
+        )
+    fi
+elif [[ "$platform" == Darwin && -z "$qt" && "$test_unlock" == ON ]]; then
+    qt="$(brew --prefix qt@5)"
+elif [[ "$platform" == Darwin && -z "$qt" ]]; then
     qt_source="$sources/qtbase-everywhere-src-5.15.19"
     qt_archive="$sources/qtbase-everywhere-opensource-src-5.15.19.tar.xz"
     qt_build="$build/qtbase-5.15.19-static"
@@ -86,12 +104,24 @@ if [[ "$platform" == Darwin && "$test_unlock" == OFF && -z "${QT5_PREFIX:-}" ]];
     fi
 fi
 
-keepass="$sources/keepassxc-2.7.12"
-fetch "https://codeload.github.com/keepassxreboot/keepassxc/tar.gz/refs/tags/2.7.12" \
-    "$keepass.tar.gz" 8a6812a6e24484af77a75bdc9cf36aaa4c5f6852c2ea664180fe6a5c0dbada6e
-if [[ ! -f "$keepass/src/config-keepassx.h.cmake" ]]; then
-    tar -xf "$keepass.tar.gz" -C "$sources"
-fi
+keepass="$sources/keepassxc-$version"
+fetch "https://codeload.github.com/keepassxreboot/keepassxc/tar.gz/refs/tags/$version" \
+    "$keepass.tar.gz" "$digest"
+# Only compile freshly extracted sources from the verified archive.
+mkdir -p "$target"
+source_root=$(mktemp -d "$target/source.XXXXXX")
+trap 'rm -rf "$source_root"' EXIT
+tar -xf "$keepass.tar.gz" -C "$source_root"
+keepass="$source_root/keepassxc-$version"
+python3 - "$keepass/CMakeLists.txt" "$version" <<'PYTHON'
+from pathlib import Path
+import re, sys
+metadata = Path(sys.argv[1]).read_text()
+actual = ".".join(re.search(r'set\(KEEPASSXC_VERSION_' + part + r' "(\d+)"\)', metadata)[1]
+                  for part in ("MAJOR", "MINOR", "PATCH"))
+if actual != sys.argv[2]:
+    raise SystemExit("Source version differs from upstream lock")
+PYTHON
 
 botan_prefix="${BOTAN_ROOT:-$build/botan${native_target:+-macos-$native_target}}"
 if [[ -z "${BOTAN_ROOT:-}" && ! -f "$botan_prefix/lib/libbotan-2.a" ]]; then
@@ -146,7 +176,7 @@ if [[ -z "${ARGON2_ROOT:-}" ]]; then
 fi
 
 cmake_args=(-S "$project/keepassxc" -B "$target" -DKDBX_AI_TEST_UNLOCK="$test_unlock"
-    -U BOTAN_INCLUDE_DIR -U BOTAN_LIBRARY -U 'Qt5*_DIR'
+    -U BOTAN_INCLUDE_DIR -U BOTAN_LIBRARY -U 'Qt?*_DIR'
     -DKEEPASSXC_SRC="$keepass/src" -DBOTAN_ROOT="$botan_prefix"
     -DARGON2_ROOT="${ARGON2_ROOT:-}" -DCMAKE_PREFIX_PATH="$qt")
 if [[ -n "$native_target" ]]; then

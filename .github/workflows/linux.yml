@@ -5,6 +5,10 @@ on:
       candidate_sha:
         type: string
         required: true
+      upstream_version:
+        type: string
+      upstream_digest:
+        type: string
 permissions:
   contents: read
 jobs:
@@ -16,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.candidate_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -24,6 +28,13 @@ jobs:
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
         with:
           version: '0.13.1'
+      - name: Reproduce the exact upstream snapshot
+        if: inputs.upstream_version != ''
+        env:
+          UPSTREAM_VERSION: ${{ inputs.upstream_version }}
+          UPSTREAM_DIGEST: ${{ inputs.upstream_digest }}
+          EXPECTED_SHA: ${{ inputs.candidate_sha }}
+        run: python3 scripts/upstream.py checkout
       - name: Install native build dependencies (Linux)
         run: sudo apt-get update && sudo apt-get install -y qtbase5-dev qt6-base-dev libargon2-dev zlib1g-dev python3.12-venv
       - run: uv sync --frozen --group test
@@ -68,7 +79,8 @@ jobs:
           stat -c '%u %a %n' / /opt /var /var/lib
           sudo build/linux-release/*/kda install --prefix /var/lib/kdbx-ai-runtime-validation --bin-dir /var/lib/kdbx-ai-runtime-validation/bin
           sudo --preserve-env=GITHUB_TOKEN /var/lib/kdbx-ai-runtime-validation/current/venv/bin/python tests/smoke_systemd_linux.py --prefix /var/lib/kdbx-ai-runtime-validation --browser-smoke tests/smoke_camoufox_linux.py
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - if: inputs.upstream_version == ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-linux-x86_64-ubuntu24.04
           path: |

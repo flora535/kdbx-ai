@@ -1,149 +1,120 @@
-import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.upstream import LOCK, accepted, candidate_files, merge, validate_pr
+from scripts import upstream as up
 
 
-BASE = "a" * 40
-HEAD = "b" * 40
-REPO = "owner/project"
-
-
-def pull_request():
-    return {"state": "open", "draft": False, "number": 2,
-            "base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPO}},
-            "head": {"sha": HEAD, "ref": "codex/upstream-keepassxc-2.8.0", "repo": {"full_name": REPO}}}
-
-
-class FakeGitHub:
-    repository = REPO
-
-    def __init__(self):
-        self.pr = pull_request()
-        self.base = BASE
-        self.job_conclusion = "success"
-        self.calls = []
-        self.ref_race = False
-        self.extra_file = False
-        self.symlink = False
-
-    def status(self, *args):
-        self.calls.append(("status", args))
-
-    def request(self, path, method="GET", data=None):
-        self.calls.append((path, method, data))
-        if path == "git/ref/heads/main":
-            return {"object": {"sha": self.base}}
-        if path == "pulls/2":
-            return self.pr
-        if path.startswith("compare/"):
-            files = [LOCK, "Cargo.toml", "Cargo.lock", "kdbx_ai/__init__.py", "keepassxc/core-version.txt"]
-            if self.extra_file: files.append(".github/workflows/evil.yml")
-            return {"merge_base_commit": {"sha": BASE}, "status": "ahead",
-                    "files": [{"filename": f, "status": "modified"} for f in files]}
-        if path.startswith("git/trees/"):
-            return {"tree": [{"path": f, "type": "blob", "mode": "120000" if self.symlink else "100644"}
-                             for f in [LOCK, "Cargo.toml", "Cargo.lock", "kdbx_ai/__init__.py", "keepassxc/core-version.txt"]]}
-        if path.startswith("actions/runs/"):
-            return {"jobs": [{"name": name, "conclusion": self.job_conclusion}
-                             for name in ["linux / build", "macos"]]}
-        if path == "git/commits/" + HEAD:
-            return {"tree": {"sha": "tested-tree"}}
-        if path == "git/commits":
-            return {"sha": "c" * 40}
-        if path == "git/refs/heads/main" and self.ref_race:
-            raise RuntimeError("non_fast_forward")
+def fixture():
+    return {
+        up.LOCK: json.dumps({"version": "2.7.12", "sha256": "1" * 64}),
+        "Cargo.toml": '[package]\nname = "kda"\nversion = "0.5.1"\n',
+        "Cargo.lock": 'name = "kda"\nversion = "0.5.1"\n\nname = "other"\nversion = "0.5.1"\n',
+        "kdbx_ai/__init__.py": '__version__ = "0.5.1"\n',
+        "keepassxc/core-version.txt": "0.5.0\n",
+    }
 
 
 class UpstreamTests(unittest.TestCase):
-    def test_stable_update_changes_only_lock_and_component_versions(self):
-        files = {
-            LOCK: json.dumps({"version": "2.7.12", "sha256": "1" * 64}),
-            "Cargo.toml": '[package]\nname = "kda"\nversion = "0.5.1"\n',
-            "Cargo.lock": 'name = "kda"\nversion = "0.5.1"\n\nname = "other"\nversion = "0.5.1"\n',
-            "kdbx_ai/__init__.py": '__version__ = "0.5.1"\n',
-            "keepassxc/core-version.txt": "0.5.0\n",
-        }
-        changed = candidate_files(files, "2.8.0", "2" * 64)
+    def test_stable_update_changes_only_version_fields(self):
+        files = fixture()
+        changed = up.candidate_files(files, *up.BOOTSTRAP[1:])
         self.assertEqual(set(changed), set(files))
-        self.assertEqual(json.loads(changed[LOCK])["version"], "2.8.0")
         self.assertIn('name = "other"\nversion = "0.5.1"', changed["Cargo.lock"])
         self.assertEqual(changed["keepassxc/core-version.txt"], "0.5.2\n")
-        for invalid in ["2.8.0-beta1", "../main", "2.7.12", "2.7.11"]:
+        self.assertEqual(up.candidate_files(changed, "2.8.1", "2" * 64)["keepassxc/core-version.txt"], "0.5.3\n")
+        for invalid in ["2.8.0-beta1", "../main", "2.7.12", "2.7.11", "2.9.0", "2.8.0"]:
             with self.assertRaises(ValueError):
-                candidate_files(files, invalid, "2" * 64)
+                up.candidate_files(files, invalid, "2" * 64)
 
     def test_real_repository_versions_are_a_valid_discovery_input(self):
         root = Path(__file__).resolve().parents[1]
-        files = {path: (root / path).read_text() for path in
-                 [LOCK, "Cargo.toml", "Cargo.lock", "kdbx_ai/__init__.py", "keepassxc/core-version.txt"]}
-        major, minor, patch = map(int, json.loads(files[LOCK])["version"].split("."))
-        changed = candidate_files(files, f"{major}.{minor}.{patch + 1}", "2" * 64)
+        files = {path: (root / path).read_text() for path in up.PATHS}
+        major, minor, patch_number = up.version(json.loads(files[up.LOCK])["version"])
+        changed = up.candidate_files(files, f"{major}.{minor}.{patch_number + 1}", "2" * 64)
         self.assertIn('name = "kda"', changed["Cargo.lock"])
 
-    def test_fork_draft_wrong_base_and_wrong_branch_are_rejected(self):
-        for group, key, value in [("head", "repo", {"full_name": "attacker/fork"}),
-                                  ("base", "ref", "other"), ("head", "ref", "feature"),
-                                  ("base", "sha", "c" * 40)]:
-            pr = pull_request()
-            pr[group][key] = value
+    def test_no_automatic_minor_upgrade_or_prerelease(self):
+        self.assertEqual(up.discover("2.7.12", True), up.BOOTSTRAP[1:])
+        with patch.object(subprocess, "check_output") as api:
+            for prerelease, tag in [(True, "2.7.13"), (False, "2.8.0")]:
+                api.return_value = json.dumps(dict(draft=False, prerelease=prerelease, tag_name=tag))
+                with self.assertRaises(ValueError):
+                    up.discover("2.7.12", False)
+            self.assertIsNone(up.discover("2.8.0", False))
+
+
+class ReceiptTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        self.git("init", "--template=", "-b", "main")
+        for path, content in fixture().items():
+            name = self.repo / path
+            name.parent.mkdir(exist_ok=True)
+            name.write_text(content)
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Initial")
+        self.base = self.git("rev-parse", "HEAD")
+        self.commit = self.generate()
+        self.run = dict(id=123, run_attempt=1, path=up.WORKFLOW, event="workflow_dispatch",
+                        head_sha=self.base, head_branch="main", conclusion="success")
+        self.jobs = [dict(name=name, conclusion="success")
+                     for name in ("prepare", "linux / build", "macos", "baseline", "Publish " + self.commit)]
+
+    def git(self, *args):
+        return up.git(self.repo, *args).strip()
+
+    def generate(self):
+        return up.candidate(self.repo, self.base, *up.BOOTSTRAP[1:], "123", "1")
+
+    def verify(self):
+        responses = {"actions/runs/123/attempts/1": self.run,
+                     "actions/runs/123/attempts/1/jobs": {"jobs": self.jobs}}
+        up.verify_update(self.repo, self.base, self.commit, responses.__getitem__)
+
+    def test_deterministic_single_parent_and_no_worktree_changes(self):
+        self.assertEqual(self.generate(), self.commit)
+        self.assertEqual(self.git("show", "-s", "--format=%P", self.commit), self.base)
+        self.assertEqual(set(self.git("diff", "--name-only", self.base, self.commit).splitlines()), set(up.PATHS))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.verify()
+
+    def test_all_acceptance_jobs_must_succeed(self):
+        for job in self.jobs:
+            for failed in ("failure", "cancelled", "skipped", None):
+                with patch.dict(job, conclusion=failed), self.assertRaises(ValueError):
+                    self.verify()
+        self.jobs.pop()
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_foreign_run_or_wrong_parent_rejected(self):
+        for invalid in [dict(event="push"), dict(path="other"), dict(head_branch="other"),
+                        dict(head_sha=self.commit), dict(conclusion="failure"), dict(run_attempt=2)]:
+            with patch.dict(self.run, invalid), self.assertRaises(ValueError):
+                self.verify()
+
+    def test_edited_tree_or_metadata_cannot_reuse_run(self):
+        raw = self.git("cat-file", "commit", self.commit) + "\n"
+        for modified in (raw.replace(self.git("rev-parse", self.commit + "^{tree}"),
+                                     self.git("rev-parse", self.base + "^{tree}")),
+                         raw.replace("Contributors", "Other")):
             with self.assertRaises(ValueError):
-                validate_pr(pr, REPO, BASE)
-        for key, value in [("draft", True), ("state", "closed")]:
-            pr = pull_request(); pr[key] = value
-            with self.assertRaises(ValueError):
-                validate_pr(pr, REPO, BASE)
+                bad = up.git(self.repo, "hash-object", "-t", "commit", "-w", "--stdin", data=modified.encode()).strip()
+                up.verify_update(self.repo, self.base, bad, lambda _: self.fail("must reject locally"))
 
-    def test_no_failure_cancellation_skip_or_missing_job_authorizes_merge(self):
-        for result in ["failure", "cancelled", "skipped", "neutral", "", None]:
-            with self.assertRaises(ValueError):
-                accepted(result, "success", HEAD, BASE)
-            with self.assertRaises(ValueError):
-                accepted("success", result, HEAD, BASE)
-            api = FakeGitHub(); api.job_conclusion = result
-            with self.assertRaises(ValueError):
-                self.run_merge(api)
-            self.assertFalse(any(call[0] == "git/refs/heads/main" for call in api.calls))
-
-    def run_merge(self, api):
-        args = argparse.Namespace(pr=2, sha=HEAD, base=BASE, linux="success", mac="success", bootstrap=True)
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
-                "GITHUB_RUN_ID": "123", "GITHUB_OUTPUT": str(Path(temporary) / "output")}):
-            merge(api, args)
-
-    def test_changed_head_and_changed_main_cannot_merge(self):
-        for changed in ["head", "base"]:
-            api = FakeGitHub()
-            if changed == "head": api.pr["head"]["sha"] = "d" * 40
-            else: api.base = "e" * 40
-            with self.assertRaises(ValueError): self.run_merge(api)
-            self.assertFalse(any(call[0] == "git/refs/heads/main" for call in api.calls))
-
-    def test_workflow_edits_and_symlinks_cannot_pass_the_merge_gate(self):
-        for field in ["extra_file", "symlink"]:
-            api = FakeGitHub(); setattr(api, field, True)
-            with self.assertRaises(ValueError): self.run_merge(api)
-            self.assertFalse(any(call[0] == "git/refs/heads/main" for call in api.calls))
-
-    def test_success_merges_exact_tested_tree_without_forcing_or_publishing(self):
-        api = FakeGitHub(); self.run_merge(api)
-        created = next(call for call in api.calls if call[0] == "git/commits")
-        self.assertEqual(created[2]["tree"], "tested-tree")
-        self.assertEqual(created[2]["parents"], [BASE, HEAD])
-        moved = next(call for call in api.calls if call[0] == "git/refs/heads/main")
-        self.assertFalse(moved[2]["force"])
-        self.assertFalse(any("releases" in call[0] or "tags" in call[0] for call in api.calls))
-
-    def test_concurrent_main_update_fails_instead_of_overwriting(self):
-        api = FakeGitHub(); api.ref_race = True
-        with self.assertRaisesRegex(RuntimeError, "non_fast_forward"): self.run_merge(api)
-        self.assertFalse(any(call[0] == "actions/workflows/release.yml/dispatches" for call in api.calls))
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_source_symlinks_refused(self):
+        lock = self.repo / up.LOCK
+        lock.unlink()
+        lock.symlink_to("not-a-lock")
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Symlink")
+        self.base = self.git("rev-parse", "HEAD")
+        with self.assertRaises(ValueError):
+            self.generate()

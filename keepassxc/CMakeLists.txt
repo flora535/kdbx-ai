@@ -1,11 +1,11 @@
-# kdbx-ai child executable: trimmed KeePassXC 2.7.12 core.
+# kdbx-ai child executable: trimmed KeePassXC core.
 #
 # This is an independent subproject: it compiles only the upstream core,
 # format, crypto, stream and key sources required by the private JSON
 # protocol child.  It intentionally does not build the GUI, browser,
 # CLI command registry, exporters, networking or KeeShare code.
 
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.19)
 project(kdbx-ai-child LANGUAGES C CXX)
 
 option(KDBX_AI_TEST_UNLOCK "Build test-only synthetic unlock hooks and test tools" OFF)
@@ -14,19 +14,28 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-if(NOT EXISTS "${KEEPASSXC_SRC}/config-keepassx.h.cmake")
-    message(FATAL_ERROR "Set KEEPASSXC_SRC to the KeePassXC 2.7.12 src directory.")
-endif()
-
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/upstream.json" lock)
+string(JSON KEEPASSXC_VERSION GET "${lock}" version)
 set(CMAKE_C_STANDARD 99)
-set(CMAKE_CXX_STANDARD 17)
+if(KEEPASSXC_VERSION VERSION_LESS "2.8.0")
+    set(qt Qt5)
+    set(template_suffix cmake)
+    set(CMAKE_CXX_STANDARD 17)
+    find_package(Qt5 5.12 REQUIRED COMPONENTS Core Concurrent Gui Widgets)
+else()
+    set(qt Qt6)
+    set(template_suffix in)
+    set(CMAKE_CXX_STANDARD 20)
+    set(KEEPASSXC_DIST_TYPE "Native")
+    find_package(Qt6 6.2.4 REQUIRED COMPONENTS Core Concurrent Gui Widgets)
+endif()
+message(STATUS "Building KeePassXC ${KEEPASSXC_VERSION} with ${qt}")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt5 5.12 REQUIRED COMPONENTS Core Concurrent Gui Widgets)
 if(APPLE AND NOT KDBX_AI_TEST_UNLOCK)
-    get_target_property(qt_core_type Qt5::Core TYPE)
+    get_target_property(qt_core_type ${qt}::Core TYPE)
     if(NOT qt_core_type STREQUAL "STATIC_LIBRARY")
         message(FATAL_ERROR "The macOS release broker requires static Qt. Use keepassxc/build.sh.")
     endif()
@@ -34,7 +43,7 @@ endif()
 find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 
-# Botan (2.11+; 2.x is what KeePassXC 2.7.12 expects by default)
+# Botan (2.11+; 2.x is what KeePassXC expects by default)
 find_path(BOTAN_INCLUDE_DIR NAMES botan/build.h
         HINTS "${BOTAN_ROOT}/include" "${BOTAN_ROOT}/include/botan-2"
         PATH_SUFFIXES botan-2)
@@ -59,15 +68,14 @@ if(NOT ARGON2_INCLUDE_DIR OR NOT ARGON2_LIBRARY)
     message(FATAL_ERROR "libargon2 not found. Set ARGON2_ROOT or ARGON2_INCLUDE_DIR/ARGON2_LIBRARY.")
 endif()
 
-set(KEEPASSXC_VERSION "2.7.12")
 set(KEEPASSXC_BUILD_TYPE "Release")
 set(KEEPASSXC_BUILD_TYPE_RELEASE TRUE)
 set(PLUGIN_INSTALL_DIR "lib/keepassxc")
 set(DATA_INSTALL_DIR "share/keepassxc")
-set(GIT_HEAD "2.7.12")
-configure_file("${KEEPASSXC_SRC}/config-keepassx.h.cmake"
+set(GIT_HEAD "${KEEPASSXC_VERSION}")
+configure_file("${KEEPASSXC_SRC}/config-keepassx.h.${template_suffix}"
         "${CMAKE_CURRENT_BINARY_DIR}/config-keepassx.h" @ONLY)
-configure_file("${KEEPASSXC_SRC}/git-info.h.cmake"
+configure_file("${KEEPASSXC_SRC}/git-info.h.${template_suffix}"
         "${CMAKE_CURRENT_BINARY_DIR}/git-info.h" @ONLY)
 
 set(KDBX_AI_UPSTREAM_SOURCES
@@ -115,7 +123,6 @@ set(KDBX_AI_UPSTREAM_SOURCES
         keys/FileKey.cpp
         keys/PasswordKey.cpp
         keys/drivers/YubiKey.h
-        keys/drivers/YubiKeyStub.cpp
         streams/HashedBlockStream.cpp
         streams/HashingStream.cpp
         streams/HmacBlockStream.cpp
@@ -125,9 +132,15 @@ set(KDBX_AI_UPSTREAM_SOURCES
         streams/qtiocompressor.cpp
         thirdparty/zxcvbn/zxcvbn.c)
 
+if(qt STREQUAL "Qt6")
+    list(APPEND KDBX_AI_UPSTREAM_SOURCES core/EntryPlaceholders.cpp)
+    set(hardware_stub NoHardwareKeys.cpp)
+else()
+    list(APPEND KDBX_AI_UPSTREAM_SOURCES keys/drivers/YubiKeyStub.cpp)
+endif()
 list(TRANSFORM KDBX_AI_UPSTREAM_SOURCES PREPEND "${KEEPASSXC_SRC}/")
 
-add_library(kdbx_ai_core STATIC ${KDBX_AI_UPSTREAM_SOURCES})
+add_library(kdbx_ai_core STATIC ${KDBX_AI_UPSTREAM_SOURCES} ${hardware_stub})
 
 target_include_directories(kdbx_ai_core PUBLIC
         "${KEEPASSXC_SRC}"
@@ -135,8 +148,8 @@ target_include_directories(kdbx_ai_core PUBLIC
         "${KEEPASSXC_SRC}/thirdparty/zxcvbn"
         "${BOTAN_INCLUDE_DIR}"
         "${ARGON2_INCLUDE_DIR}"
-        ${Qt5Gui_INCLUDE_DIRS}
-        ${Qt5Widgets_INCLUDE_DIRS})
+        ${${qt}Gui_INCLUDE_DIRS}
+        ${${qt}Widgets_INCLUDE_DIRS})
 
 target_compile_definitions(kdbx_ai_core PUBLIC
         KEEPASSX_BUILDING_CORE
@@ -148,9 +161,9 @@ target_compile_options(kdbx_ai_core PRIVATE
         -Wall -Wextra -Wno-long-long -Wno-deprecated-declarations)
 
 target_link_libraries(kdbx_ai_core PUBLIC
-        Qt5::Core
-        Qt5::Concurrent
-        Qt5::Gui
+        ${qt}::Core
+        ${qt}::Concurrent
+        ${qt}::Gui
         "${BOTAN_LIBRARY}"
         "${ARGON2_LIBRARY}"
         ZLIB::ZLIB
@@ -198,7 +211,7 @@ if(KDBX_AI_TEST_UNLOCK)
     # Test-only unlock hooks: never compiled or linked into a release child.
     target_sources(kdbx-ai-child PRIVATE TestUnlockHook.cpp TestUnlockHook.h
         MasterPasswordDialog.cpp MasterPasswordDialog.h SecureEventInput.cpp SecureEventInput.h)
-    target_link_libraries(kdbx-ai-child PRIVATE Qt5::Widgets)
+    target_link_libraries(kdbx-ai-child PRIVATE ${qt}::Widgets)
     if(APPLE)
         target_link_libraries(kdbx-ai-child PRIVATE "-framework Carbon")
     endif()
@@ -215,7 +228,7 @@ if(KDBX_AI_TEST_UNLOCK)
             SecureEventInput.h)
     target_compile_definitions(kdbx-ai-dialog-test PRIVATE KDBX_AI_ENABLE_TEST_UNLOCK)
     target_include_directories(kdbx-ai-dialog-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(kdbx-ai-dialog-test PRIVATE Qt5::Widgets)
+    target_link_libraries(kdbx-ai-dialog-test PRIVATE ${qt}::Widgets)
     if(APPLE)
         target_link_libraries(kdbx-ai-dialog-test PRIVATE "-framework Carbon")
     endif()
@@ -224,7 +237,7 @@ if(KDBX_AI_TEST_UNLOCK)
             tests/secure_input_test.cpp
             SecureEventInput.cpp
             SecureEventInput.h)
-    target_link_libraries(kdbx-ai-secure-input-test PRIVATE Qt5::Core)
+    target_link_libraries(kdbx-ai-secure-input-test PRIVATE ${qt}::Core)
     target_include_directories(kdbx-ai-secure-input-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     if(APPLE)
         target_link_libraries(kdbx-ai-secure-input-test PRIVATE "-framework Carbon")

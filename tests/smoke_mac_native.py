@@ -1,6 +1,7 @@
 """Exercise the native broker and native Chrome host with a synthetic vault."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ from kdbx_ai.broker import call
 from kdbx_ai.chrome_info import CODEX_EXTENSION
 from kdbx_ai import __version__
 from kdbx_ai.protocol import Failure, sockets
-from kdbx_ai.setup_chrome import prepare, register
+from kdbx_ai.setup_chrome import HOST, prepare, register
 from smoke import SiteFixture, expect, test_worker
 
 
@@ -49,6 +50,26 @@ def start_broker(child, vault, config, key, extension_id, master):
     finally:
         os.close(writer)
         os.close(descriptor)
+
+
+@contextmanager
+def hosted_manifest(profile):
+    # Chrome on a hosted Mac can use its per-user host registry even with a
+    # custom profile. Never install into a developer's browser or overwrite a host.
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
+        yield
+        return
+    relative = Path("NativeMessagingHosts") / f"{HOST}.json"
+    target = Path.home() / "Library/Application Support/Google/Chrome" / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    content = (profile / relative).read_bytes()
+    with target.open("xb") as output:
+        output.write(content)
+    try:
+        yield
+    finally:
+        if target.exists() and target.read_bytes() == content:
+            target.unlink()
 
 
 def exercise(child, work):
@@ -126,7 +147,7 @@ def exercise(child, work):
         direct = subprocess.run([str(child), "--chrome-host", str(key), extension_id,
                                  f"chrome-extension://{extension_id}/"], capture_output=True, timeout=5)
         expect(direct.returncode != 0 and not direct.stdout, "native host rejects a non-Chrome parent")
-        with sync_playwright() as playwright:
+        with hosted_manifest(profile), sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(
                 str(profile), executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                 headless=False, no_viewport=True, args=["--enable-unsafe-extension-debugging", "--window-size=1280,720"],

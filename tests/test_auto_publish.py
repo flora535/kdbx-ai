@@ -51,9 +51,15 @@ class AutomaticPushTests(unittest.TestCase):
         self.scanner.write_text('#!/bin/sh\nexit 0\n')
         self.scanner.chmod(0o700)
         (self.control / 'private-policy.json').write_text(json.dumps({'identifiers': ['synthetic-private-marker'], 'forbidden_objects': []}))
-        self.config = {'destination': str(self.remote), 'omit': ['README.md'], 'translations': {}, 'mutable': ['notes.txt'],
+        self.git('switch', '-c', 'upgrade')
+        (self.repo / 'core.txt').write_text('Frozen upgrade implementation\n')
+        self.commit()
+        self.frozen = self.git('rev-parse', 'HEAD')
+        self.git('switch', 'development')
+        self.config = {'destination': str(self.remote), 'omit': ['README.md'], 'translations': {},
                        'scanner_sha256': hashlib.sha256(self.scanner.read_bytes()).hexdigest(),
-                       'accepted': {'version': '0.5.1', 'product_sha256': publication.fingerprint(self.entries(), ['notes.txt'])}}
+                       'freeze': {'version': '0.6.0', 'branches': ['refs/heads/upgrade'],
+                                  'commits': [self.frozen], 'blobs': [self.git('rev-parse', 'upgrade:core.txt')]}}
         self.save_config()
         binary = self.root / 'bin'
         binary.mkdir()
@@ -81,9 +87,6 @@ class AutomaticPushTests(unittest.TestCase):
     def commit(self, message='Development change'):
         self.git('add', '--all')
         self.git('commit', '-m', message)
-
-    def entries(self):
-        return {p.name: ('100644', p.read_bytes()) for p in self.repo.iterdir() if p.is_file()}
 
     def save_config(self):
         (self.control / 'automatic.json').write_text(json.dumps(self.config))
@@ -134,11 +137,53 @@ class AutomaticPushTests(unittest.TestCase):
         self.commit()
         self.assert_stopped(self.run_git('push', '--no-verify'), before)
 
-    def test_version_rename_cannot_hide_unaccepted_product_changes(self):
-        before = self.tip()
-        (self.repo / 'core.txt').write_text('Unaccepted implementation\n')
+    def test_normal_product_edits_and_new_versions_publish_without_acceptance(self):
+        (self.repo / 'core.txt').write_text('New product code\n')
         self.commit()
-        self.assert_stopped(self.run_git('push'), before)
+        self.assertEqual(self.run_git('push').returncode, 0)
+        (self.repo / 'Cargo.toml').write_text('[package]\nname="synthetic"\nversion="0.7.0"\n')
+        (self.repo / 'new.rs').write_text('fn main() {}\n')
+        self.commit()
+        self.git('push')
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':core.txt'),
+                         'New product code')
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':new.rs'),
+                         'fn main() {}')
+
+    def test_frozen_commit_survives_branch_rename_and_version_change(self):
+        self.git('switch', '-c', 'renamed', self.frozen)
+        (self.repo / 'core.txt').write_text('Modified implementation\n')
+        (self.repo / 'Cargo.toml').write_text('[package]\nversion="0.7.0"\n')
+        self.commit()
+        self.assert_stopped(self.run_git('push', '--no-verify'), self.tip())
+
+    def test_merge_with_clean_tree_still_has_frozen_second_parent(self):
+        self.git('merge', '-s', 'ours', '--no-edit', 'upgrade')
+        self.assert_stopped(self.run_git('push'), self.tip())
+
+    def test_branch_name_remains_frozen_after_rewriting_history(self):
+        self.git('switch', '-C', 'upgrade', 'development')
+        self.assert_stopped(self.run_git('push'), self.tip())
+
+    def test_copied_upgrade_file_is_blocked_even_under_new_path(self):
+        (self.repo / 'copy.txt').write_text('Frozen upgrade implementation\n')
+        self.commit()
+        self.assert_stopped(self.run_git('push'), self.tip())
+
+    def test_frozen_release_candidate_is_blocked(self):
+        (self.repo / 'Cargo.toml').write_text('[package]\nversion="0.6.0-rc.1+build"\n')
+        self.commit()
+        self.assert_stopped(self.run_git('push'), self.tip())
+
+    def test_missing_freeze_config_stops_publication(self):
+        del self.config['freeze']
+        self.save_config()
+        self.assert_stopped(self.run_git('push'), self.tip())
+
+    def test_private_id_from_another_branch_is_blocked(self):
+        (self.repo / 'core.txt').write_text(self.frozen)
+        self.commit()
+        self.assert_stopped(self.run_git('push'), self.tip())
 
     def test_private_identifier_blocks_upload_without_echoing_value(self):
         before = self.tip()
@@ -272,7 +317,6 @@ class AutomaticPushTests(unittest.TestCase):
         blob = self.git('hash-object', '-w', str(path))
         path.unlink()
         self.config['required_files'] = {'enforcement.txt': blob}
-        self.config['mutable'].append('enforcement.txt')
         self.save_config()
         result = self.run_git('push')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -284,7 +328,6 @@ class AutomaticPushTests(unittest.TestCase):
         path.write_text('Reviewed publication control\n')
         blob = self.git('hash-object', '-w', str(path))
         self.config['required_files'] = {'enforcement.txt': blob}
-        self.config['mutable'].append('enforcement.txt')
         self.save_config()
         path.write_text('Disabled controls\n')
         self.commit()
@@ -327,7 +370,6 @@ class AutomaticPushTests(unittest.TestCase):
         self.assert_stopped(result, before)
 
     def test_archive_substitution_never_expands_private_commit_metadata(self):
-        self.config['mutable'].append('.gitattributes')
         self.save_config()
         (self.repo / '.gitattributes').write_text('notes.txt export-subst\n')
         (self.repo / 'notes.txt').write_text('$Format:%H$\n')
