@@ -1,0 +1,36 @@
+*.[kK][dD][bB][xX]
+*.kdbx-ai.lock
+.venv/
+__pycache__/
+*.egg-info/
+/build/
+/target/
+/logs/
+/sites.local.json
+/work/
+/dist/
+/release/requirements-linux.txt
+
+# Local credentials, browser state, recordings and development metadata.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keychain*
+*.cast
+*.mp4
+*.mov
+*.har
+*.log
+.DS_Store
+.idea/
+.vscode/
+.codex/
+.agents/
+.ccc/
+
+# Keep the unpublished README draft local until it is ready.
+/README.md

@@ -1,0 +1,24 @@
+[project]
+name = "kdbx-ai"
+dynamic = ["version"]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+linux = ["camoucore==0.6.3", "playwright==1.62.0", "pykeepass==4.2.0"]
+
+[dependency-groups]
+test = ["pykeepass==4.2.0", "playwright==1.62.0"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["kdbx_ai"]
+
+[tool.setuptools.dynamic]
+version = {attr = "kdbx_ai.__version__"}
+
+[tool.setuptools.package-data]
+kdbx_ai = ["extension.js", "chrome-guard.mjs", "chrome-login.mjs", "keepassxc-form.mjs", "keepassxc-browser.LICENSE"]

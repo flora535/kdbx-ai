@@ -1,0 +1,14 @@
+{
+  "child": "/opt/kdbx-ai/current/libexec/kdbx-ai-vault",
+  "client_user": "REPLACE_WITH_EXISTING_AGENT_USER",
+  "socket": "/run/kdbx-ai/broker.sock",
+  "vaults": [
+    {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Personal",
+      "database": "/var/lib/kdbx-ai/vault.kdbx",
+      "master_credential": "vaults_master-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "login_hosts": {}
+    }
+  ]
+}

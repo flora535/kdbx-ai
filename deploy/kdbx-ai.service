@@ -1,0 +1,56 @@
+[Unit]
+Description=kdbx-ai read-only KDBX broker (DynamicUser)
+Documentation=file:///opt/kdbx-ai/current/README.md
+Requires=kdbx-ai.socket
+After=kdbx-ai.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# Distinct from the old permanent "kdbx-ai" account. Do not run useradd for
+# this name: DynamicUser requires it to be absent so systemd allocates a
+# transient UID. The old account remains until its consumers are migrated.
+User=kdbx-ai-runtime
+DynamicUser=yes
+ExecStart=/opt/kdbx-ai/current/venv/bin/python -m kdbx_ai.linux_service --config /etc/kdbx-ai/config.json
+
+# Required: the source must stay root:root 0600. systemd reads it as root and
+# exposes a service-owned copy through $CREDENTIALS_DIRECTORY/vaults_master-<vault-id>.
+LoadCredential=vaults:/etc/kdbx-ai/credentials
+
+# Optional entry-ID metadata. New installations may use config "entry" instead.
+LoadCredential=entry
+
+# $STATE_DIRECTORY is /var/lib/kdbx-ai and holds the KDBX and connector OAuth
+# state. Under DynamicUser systemd uses /var/lib/private/kdbx-ai and maintains
+# the /var/lib/kdbx-ai symlink, so do not use the transient numeric UID.
+StateDirectory=kdbx-ai
+StateDirectoryMode=0700
+CacheDirectory=kdbx-ai
+CacheDirectoryMode=0700
+
+# Keep /run/kdbx-ai itself root-owned for the socket unit. Only this nested
+# runtime directory is owned by the transient service UID.
+RuntimeDirectory=kdbx-ai/service
+RuntimeDirectoryMode=0750
+
+# DynamicUser has no stable home. Point HOME and XDG locations at the managed
+# directories so browser and library caches survive UID changes.
+Environment=HOME=%S/kdbx-ai
+Environment=XDG_STATE_HOME=%S/kdbx-ai
+Environment=XDG_CACHE_HOME=%C/kdbx-ai
+Environment=PYTHONUNBUFFERED=1
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=kdbx-ai local credential-broker socket
+
+[Socket]
+ListenStream=/run/kdbx-ai/broker.sock
+# The socket unit runs as root, so DirectoryMode=0755 leaves /run/kdbx-ai
+# root-owned and not writable by group/others. The service accepts only the
+# configured Agent UID via SO_PEERCRED even though the node is 0666.
+SocketMode=0666
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

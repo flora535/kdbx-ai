@@ -1,0 +1,84 @@
+name: Linux acceptance
+on:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      QT_QPA_PLATFORM: offscreen
+      BUILD_COMMIT: ${{ inputs.candidate_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: '0.13.1'
+      - name: Install native build dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y qtbase5-dev qt6-base-dev libargon2-dev zlib1g-dev python3.12-venv
+      - run: uv sync --frozen --group test
+      - name: Build and test Rust CLI
+        run: |
+          test "$(git rev-parse HEAD)" = "$BUILD_COMMIT"
+          rustup update stable
+          cargo build --release --locked
+          cargo test --locked
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        id: native-cache
+        with:
+          path: |
+            build/botan
+            build/sources
+          key: native-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('keepassxc/build.sh') }}
+      - name: Check tag version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: uv run python -c 'import os; from kdbx_ai import __version__; assert os.environ["GITHUB_REF_NAME"] == "v" + __version__'
+      - run: bash keepassxc/build.sh
+      - run: bash keepassxc/build.sh --test
+      - run: uv run python -m unittest discover -s tests -p 'test_*.py'
+      - run: node --test tests/chrome-guard.test.mjs tests/chrome-login.test.mjs
+      - name: Build wheel
+        run: uv build --wheel
+      - name: Export locked Linux dependencies
+        run: |
+          mkdir -p release
+          uv export --frozen --extra linux --no-dev --no-emit-project --no-header --no-annotate > release/requirements-linux.txt
+      - name: Package Linux
+        run: |
+          version=$(uv run python -c 'from kdbx_ai import __version__; print(__version__)')
+          uv run python scripts/package_release.py --cli target/release/kda --wheel dist/kdbx_ai-"$version"-py3-none-any.whl --child build/kdbx-ai-vault --output dist --version "$version" --commit "$BUILD_COMMIT"
+      - name: Verify Linux installation and systemd isolation
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python=$(uv run python -c 'import sys; print(sys.executable)')
+          sudo "$python" -m playwright install-deps firefox
+          mkdir -p build/linux-release
+          tar -xzf dist/kdbx-ai-*-linux-x86_64-ubuntu24.04.tar.gz -C build/linux-release
+          stat -c '%u %a %n' / /opt /var /var/lib
+          sudo build/linux-release/*/kda install --prefix /var/lib/kdbx-ai-runtime-validation --bin-dir /var/lib/kdbx-ai-runtime-validation/bin
+          sudo --preserve-env=GITHUB_TOKEN /var/lib/kdbx-ai-runtime-validation/current/venv/bin/python tests/smoke_systemd_linux.py --prefix /var/lib/kdbx-ai-runtime-validation --browser-smoke tests/smoke_camoufox_linux.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-linux-x86_64-ubuntu24.04
+          path: |
+            dist/kdbx-ai-*.tar.gz
+            dist/kdbx-ai-*.tar.gz.sha256
+          if-no-files-found: error
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            build/botan
+            build/sources
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}

@@ -1,0 +1,212 @@
+name: Follow KeePassXC
+on:
+  schedule:
+    - cron: '23 2 * * 3' # Wednesday 02:23 UTC
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Existing operator-prepared bootstrap PR; leave empty for stable discovery
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keepassxc-upstream
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: ${{ vars.KDA_ENABLE_UPSTREAM == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # Private draft baseline packages require push access to download.
+      pull-requests: write
+      statuses: write
+    outputs:
+      changed: ${{ steps.candidate.outputs.changed }}
+      sha: ${{ steps.candidate.outputs.sha }}
+      base: ${{ steps.candidate.outputs.base }}
+      pr: ${{ steps.candidate.outputs.pr }}
+    steps:
+      # Privileged preparation runs the workflow's trusted source, never the PR checkout.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: candidate
+        name: Discover stable release or verify explicit bootstrap candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_PR: ${{ inputs.pull_request || '0' }}
+        run: python3 scripts/upstream.py prepare --pr "$BOOTSTRAP_PR"
+      - name: Download existing baseline distribution
+        if: steps.candidate.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ vars.KDA_UPSTREAM_BASELINE_TAG || 'v0.5.1' }}
+        run: |
+          [[ "$BASELINE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p baseline
+          gh release download "$BASELINE" --repo "$GITHUB_REPOSITORY" --dir baseline --pattern '*macos-arm64.tar.gz' --pattern '*macos-arm64.tar.gz.sha256'
+          (cd baseline && shasum -a 256 -c *.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.candidate.outputs.changed == 'true'
+        with:
+          name: upstream-mac-baseline
+          path: baseline/
+          if-no-files-found: error
+
+  linux:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/linux.yml
+    with:
+      candidate_sha: ${{ needs.prepare.outputs.sha }}
+
+  macos:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CANDIDATE_SHA: ${{ needs.prepare.outputs.sha }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: '0.13.1'
+      - run: uv sync --frozen --group test
+      - name: Build and test frontend
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          cargo build --release --locked
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        id: native-cache
+        with:
+          path: |
+            build/sources
+            build/botan-macos-13.0
+            build/botan
+            build/qtbase-6.11.3-static
+          key: upstream-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('keepassxc/build.sh') }}
+      - name: Build production and synthetic native binaries
+        run: |
+          bash keepassxc/build.sh
+          bash keepassxc/build.sh --test
+      - name: Native, vault isolation and browser logic regression
+        run: |
+          uv run python -m unittest discover -s tests -p 'test_*.py'
+          node --test tests/chrome-guard.test.mjs tests/chrome-login.test.mjs
+      - name: Isolated Chrome native end-to-end regression
+        run: uv run --with playwright==1.65.3 python tests/smoke_mac_native.py --child build/keepassxc-test/kdbx-ai-mac-broker-test
+      - name: Sign and package genuine standalone candidate
+        run: |
+          uv run python scripts/sign_macos.py target/release/kda
+          uv run python scripts/sign_macos.py build/kdbx-ai-vault
+          version=$(uv run python -c 'from kdbx_ai import __version__; print(__version__)')
+          uv run python scripts/package_release.py --cli target/release/kda --child build/kdbx-ai-vault --output dist --version "$version" --commit "$CANDIDATE_SHA"
+          mkdir -p build/candidate
+          tar -xzf dist/*macos-arm64.tar.gz -C build/candidate
+          target/release/kda verify build/candidate/kdbx-ai-*-macos-arm64
+          uv run python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          from kdbx_ai import __version__
+          package = next(Path('build/candidate').glob('kdbx-ai-*'))
+          manifest = json.loads((package / 'release.json').read_text())
+          assert manifest['commit'] == os.environ['CANDIDATE_SHA']
+          assert manifest['version'] == __version__
+          assert manifest['native_version'] == Path('keepassxc/core-version.txt').read_text().strip()
+          print('Verified package commit, component versions and SHA-256:',
+                hashlib.sha256(next(Path('dist').glob('*macos-arm64.tar.gz')).read_bytes()).hexdigest())
+          PY
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: upstream-mac-baseline
+          path: build/baseline
+      - name: Prepare disposable keychain and independent synthetic vaults
+        run: |
+          sudo chown root:wheel /usr/local/bin
+          sudo chmod 755 /usr/local/bin
+          security create-keychain -p synthetic-keychain "$RUNNER_TEMP/upstream.keychain-db"
+          security set-keychain-settings -lut 21600 "$RUNNER_TEMP/upstream.keychain-db"
+          security unlock-keychain -p synthetic-keychain "$RUNNER_TEMP/upstream.keychain-db"
+          security default-keychain -d user -s "$RUNNER_TEMP/upstream.keychain-db"
+          security list-keychains -d user -s "$RUNNER_TEMP/upstream.keychain-db"
+          (cd build/baseline && shasum -a 256 -c *.sha256 && tar -xzf *macos-arm64.tar.gz)
+          uv run python - <<'PY'
+          import os, shutil
+          from pathlib import Path
+          from pykeepass import create_database, PyKeePass
+          path = Path(os.environ['RUNNER_TEMP']) / 'existing vault.kdbx'
+          db = create_database(path, password='synthetic-vault-only')
+          db.add_entry(db.root_group, 'Shared account', 'synthetic-personal', 'synthetic-entry-personal')
+          db.save()
+          second = path.with_name('work vault.kdbx')
+          shutil.copyfile(path, second)
+          work = PyKeePass(second, password='synthetic-vault-only')
+          work.entries[0].username = 'synthetic-work'
+          work.entries[0].password = 'synthetic-entry-work'
+          work.password = 'synthetic-work-only'
+          work.save()
+          path.chmod(0o600)
+          second.chmod(0o600)
+          PY
+      - name: Record real package upgrade and authorize each changed native grant
+        run: |
+          uv run python tests/smoke_rust_macos.py --package build/baseline/kdbx-ai-*-macos-arm64 --output build/upstream-recording --update-archive "$PWD"/dist/*macos-arm64.tar.gz --existing-vault "$RUNNER_TEMP/existing vault.kdbx" --second-vault "$RUNNER_TEMP/work vault.kdbx" --expect-core-change
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: upstream-macos-package-and-recording
+          path: |
+            dist/*macos-arm64.tar.gz*
+            build/upstream-recording/
+            logs/
+          if-no-files-found: warn
+
+  merge:
+    if: always() && needs.prepare.outputs.changed == 'true'
+    needs: [prepare, linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+      actions: write
+    steps:
+      # Use only the trusted workflow source; do not download artifacts or run PR scripts here.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Merge exactly the successfully tested tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.prepare.outputs.pr }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          BASE: ${{ needs.prepare.outputs.base }}
+          LINUX: ${{ needs.linux.result }}
+          MACOS: ${{ needs.macos.result }}
+          BOOTSTRAP_PR: ${{ inputs.pull_request || '0' }}
+        run: |
+          if [ "$LINUX" = success ] && [ "$MACOS" = success ]; then
+            bootstrap=()
+            if [ "$BOOTSTRAP_PR" != 0 ]; then bootstrap+=(--bootstrap); fi
+            python3 scripts/upstream.py merge --pr "$PR" --sha "$SHA" --base "$BASE" --linux "$LINUX" --mac "$MACOS" "${bootstrap[@]}"
+          else
+            python3 scripts/upstream.py failed --sha "$SHA"
+            exit 1
+          fi
