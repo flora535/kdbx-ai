@@ -21,9 +21,17 @@ BLOCKED_DIRECTORIES = {'.git', '.venv', '__pycache__', 'build', 'target', 'work'
 BLOCKED_SUFFIXES = {'.kdbx', '.key', '.pem', '.p12', '.pfx', '.har', '.cast', '.log', '.mp4', '.mov', '.zip', '.gz', '.bundle'}
 
 
+def git_environment():
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(('GIT_', 'GITLEAKS_'))}
+    environment.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_NO_REPLACE_OBJECTS='1')
+    return environment
+
+
 def git(repo, *args):
-    environment = dict(os.environ, GIT_NO_REPLACE_OBJECTS='1')
-    return subprocess.check_output(['git', '-C', str(repo), *args], env=environment, stderr=subprocess.DEVNULL)
+    environment = git_environment()
+    return subprocess.check_output(['git', '-C', str(repo), *args], env=environment,
+                                   stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def reject(reason, path=''):
@@ -135,7 +143,7 @@ def check_push(repo, rows, remote='origin', url=None, **policy):
                 or local_oid != public):
             reject('only_public_to_main_is_allowed')
         if remote_oid != '0' * 40:
-            result = subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', remote_oid, public], capture_output=True)
+            result = subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', remote_oid, public], env=git_environment(), capture_output=True)
             if result.returncode:
                 reject('remote_is_not_public_ancestor')
     if not rows.strip():
@@ -164,8 +172,7 @@ def main():
             for ref in git(args.repo, 'for-each-ref', '--format=%(refname)').decode().splitlines():
                 check(args.repo, ref, **policy)
         if args.gitleaks and 'commit' in result:
-            environment = {key: value for key, value in os.environ.items() if not key.startswith('GITLEAKS_')}
-            environment['GIT_NO_REPLACE_OBJECTS'] = '1'
+            environment = git_environment()
             subprocess.run([str(args.gitleaks.resolve()), 'git', str(args.repo.resolve()),
                             '--log-opts=' + result['commit'], '--redact', '--ignore-gitleaks-allow',
                             '--no-banner'], env=environment, check=True)

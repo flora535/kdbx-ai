@@ -18,7 +18,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check snapshot guard behavior
-        run: python -m unittest discover -s tests -p test_public_snapshot.py
+        run: |
+          python -m unittest discover -s tests -p test_public_snapshot.py
+          python -m unittest discover -s tests -p test_auto_publish.py
       - name: Check anonymous history, payload and credentials
         env:
           CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

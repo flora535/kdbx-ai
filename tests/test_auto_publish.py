@@ -1,0 +1,348 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+import auto_publish as publication
+
+
+class AutomaticPushTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.repo, self.remote = self.root / 'private', self.root / 'destination.git'
+        self.repo.mkdir()
+        self.env = publication.environment()
+        self.env.update(GIT_AUTHOR_NAME='Development contributor', GIT_AUTHOR_EMAIL='developer@example.invalid',
+                        GIT_COMMITTER_NAME='Development contributor', GIT_COMMITTER_EMAIL='developer@example.invalid',
+                        GIT_AUTHOR_DATE='2020-01-02T00:00:00+0000', GIT_COMMITTER_DATE='2020-01-02T00:00:00+0000')
+        self.git('init', '--template=', '-b', 'development')
+        (self.repo / 'Cargo.toml').write_text('[package]\nname="synthetic"\nversion="0.5.1"\n')
+        (self.repo / 'core.txt').write_text('Accepted product\n')
+        (self.repo / 'notes.txt').write_text('Public baseline\n')
+        self.commit()
+        clean = dict(self.env, GIT_AUTHOR_NAME='KDBX AI Contributors', GIT_AUTHOR_EMAIL='contributors@kdbx-ai.invalid',
+                     GIT_COMMITTER_NAME='KDBX AI Contributors', GIT_COMMITTER_EMAIL='contributors@kdbx-ai.invalid',
+                     GIT_AUTHOR_DATE='2000-01-01T00:00:00+0000', GIT_COMMITTER_DATE='2000-01-01T00:00:00+0000')
+        public = self.run_git('commit-tree', self.git('rev-parse', 'HEAD^{tree}'), '-m', 'Publish source snapshot', env=clean).stdout.strip()
+        self.git('update-ref', publication.PUBLIC, public)
+        self.git('init', '--bare', '--template=', str(self.remote))
+        self.git('push', str(self.remote), publication.PUBLIC + ':' + publication.MAIN)
+        self.git('remote', 'add', 'origin', str(self.remote))
+        self.git('fetch', 'origin')
+        self.git('config', 'remote.origin.push', 'HEAD:' + publication.MAIN)
+        self.git('config', 'remote.origin.pushurl', 'kda-publish::' + str(self.remote))
+        self.git('config', 'push.followTags', 'false')
+        self.control = self.repo / '.git/kda-publication'
+        self.control.mkdir()
+        for name in ('auto_publish.py', 'publish_snapshot.py', 'check_public_snapshot.py'):
+            shutil.copyfile(SCRIPTS / name, self.control / name)
+        self.scanner = self.control / 'gitleaks'
+        self.scanner.write_text('#!/bin/sh\nexit 0\n')
+        self.scanner.chmod(0o700)
+        (self.control / 'private-policy.json').write_text(json.dumps({'identifiers': ['synthetic-private-marker'], 'forbidden_objects': []}))
+        self.config = {'destination': str(self.remote), 'omit': ['README.md'], 'translations': {}, 'mutable': ['notes.txt'],
+                       'scanner_sha256': hashlib.sha256(self.scanner.read_bytes()).hexdigest(),
+                       'accepted': {'version': '0.5.1', 'product_sha256': publication.fingerprint(self.entries(), ['notes.txt'])}}
+        self.save_config()
+        binary = self.root / 'bin'
+        binary.mkdir()
+        helper = binary / 'git-remote-kda-publish'
+        helper.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' -B ' + shlex.quote(str(self.control / 'auto_publish.py')) + ' "$@"\n')
+        helper.chmod(0o700)
+        self.env['PATH'] = str(binary) + os.pathsep + self.env['PATH']
+        # A value that existed only in private history must never reach the remote.
+        (self.repo / 'old-private.txt').write_text('Private historical content\n')
+        self.commit('Private historical detail')
+        self.private_blob = self.git('rev-parse', 'HEAD:old-private.txt')
+        (self.repo / 'old-private.txt').unlink()
+        (self.repo / 'notes.txt').write_text('Updated public content\n')
+        self.commit('Private development detail')
+
+    def run_git(self, *args, env=None):
+        return subprocess.run(['git', '-C', str(self.repo), *args], env=env or self.env, capture_output=True, text=True)
+
+    def git(self, *args):
+        result = self.run_git(*args)
+        if result.returncode:
+            self.fail(result.stderr)
+        return result.stdout.strip()
+
+    def commit(self, message='Development change'):
+        self.git('add', '--all')
+        self.git('commit', '-m', message)
+
+    def entries(self):
+        return {p.name: ('100644', p.read_bytes()) for p in self.repo.iterdir() if p.is_file()}
+
+    def save_config(self):
+        (self.control / 'automatic.json').write_text(json.dumps(self.config))
+
+    def tip(self):
+        return self.git('--git-dir=' + str(self.remote), 'rev-parse', publication.MAIN)
+
+    def assert_stopped(self, result, before):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.tip(), before)
+        self.assertEqual(self.git('rev-parse', publication.PUBLIC), before)
+
+    def test_normal_push_squashes_private_history_and_updates_correct_tracking_oid(self):
+        before, private = self.tip(), self.git('rev-parse', 'HEAD')
+        old_history = self.git('rev-list', 'HEAD')
+        result = self.run_git('push', '--porcelain')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = self.tip()
+        self.assertNotEqual(before, after)
+        self.assertEqual(self.git('rev-parse', publication.PUBLIC), after)
+        self.assertEqual(self.git('rev-parse', 'refs/remotes/origin/main'), after)
+        self.assertEqual(self.git('rev-list', 'HEAD'), old_history)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), private)
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'rev-list', '--count', '--all'), '2')
+        for secret_object in [*old_history.splitlines(), self.private_blob]:
+            self.assertNotEqual(self.run_git('--git-dir=' + str(self.remote), 'cat-file', '-e', secret_object).returncode, 0)
+        self.assertEqual(publication.check(self.remote, publication.MAIN)['commits'], 2)
+        self.assertNotIn('Private development detail', self.git('--git-dir=' + str(self.remote), 'log', '--format=%B', '--all'))
+
+    def test_repeat_push_is_a_noop(self):
+        self.assertEqual(self.run_git('push').returncode, 0)
+        before = self.tip()
+        self.assertEqual(self.run_git('push').returncode, 0)
+        self.assertEqual(self.tip(), before)
+
+    def test_dry_run_changes_no_refs_or_receipts(self):
+        before = self.tip()
+        refs = self.git('show-ref')
+        result = self.run_git('push', '--dry-run')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tip(), before)
+        self.assertEqual(self.git('show-ref'), refs)
+        self.assertFalse((self.control / 'last-push.json').exists())
+
+    def test_unaccepted_version_stops_even_without_pre_push_hook(self):
+        before = self.tip()
+        (self.repo / 'Cargo.toml').write_text('[package]\nname="synthetic"\nversion="0.6.0"\n')
+        self.commit()
+        self.assert_stopped(self.run_git('push', '--no-verify'), before)
+
+    def test_version_rename_cannot_hide_unaccepted_product_changes(self):
+        before = self.tip()
+        (self.repo / 'core.txt').write_text('Unaccepted implementation\n')
+        self.commit()
+        self.assert_stopped(self.run_git('push'), before)
+
+    def test_private_identifier_blocks_upload_without_echoing_value(self):
+        before = self.tip()
+        (self.repo / 'notes.txt').write_text('synthetic-private-marker\n')
+        self.commit()
+        result = self.run_git('push')
+        self.assert_stopped(result, before)
+        self.assertNotIn('synthetic-private-marker', result.stdout + result.stderr)
+
+    def test_new_private_commit_references_are_also_blocked(self):
+        before = self.tip()
+        private = self.git('rev-parse', 'HEAD')
+        (self.repo / 'notes.txt').write_text('Private provenance: ' + private + '\n')
+        self.commit()
+        result = self.run_git('push')
+        self.assert_stopped(result, before)
+        self.assertNotIn(private, result.stdout + result.stderr)
+
+    def test_scanner_failure_blocks_upload(self):
+        before = self.tip()
+        self.scanner.write_text('#!/bin/sh\nprintf "scanner-private-output"\nexit 1\n')
+        self.config['scanner_sha256'] = hashlib.sha256(self.scanner.read_bytes()).hexdigest()
+        self.save_config()
+        result = self.run_git('push')
+        self.assert_stopped(result, before)
+        self.assertNotIn('scanner-private-output', result.stdout + result.stderr)
+
+    def test_changed_scanner_blocks_upload(self):
+        before = self.tip()
+        self.scanner.write_text('#!/bin/sh\nexit 1\n')
+        self.assert_stopped(self.run_git('push'), before)
+
+    def test_root_readme_and_uncommitted_files_are_not_exported(self):
+        (self.repo / 'README.md').write_text('Private draft\n')
+        self.commit()
+        (self.repo / 'notes.txt').write_text('Uncommitted private note\n')
+        result = self.run_git('push')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'ls-tree', publication.MAIN, 'README.md'), '')
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':notes.txt'), 'Updated public content')
+        self.assertEqual((self.repo / 'notes.txt').read_text(), 'Uncommitted private note\n')
+
+    def test_force_tags_deletion_and_multiple_refs_are_rejected(self):
+        before = self.tip()
+        self.git('tag', 'v0.5.1')
+        for args in [('push', '--force'), ('push', '--tags'), ('push', '--mirror'), ('push', 'origin', ':' + publication.MAIN),
+                     ('push', 'origin', 'HEAD:' + publication.MAIN, 'HEAD:refs/heads/other')]:
+            with self.subTest(args=args):
+                self.assert_stopped(self.run_git(*args), before)
+
+    def test_remote_rejection_does_not_advance_local_public(self):
+        before = self.tip()
+        (self.remote / 'hooks').mkdir(exist_ok=True)
+        hook = self.remote / 'hooks/pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o700)
+        self.assert_stopped(self.run_git('push'), before)
+        self.assertTrue((self.control / 'pending.json').exists())
+
+    def test_receipt_recovers_successful_push_after_local_failure(self):
+        before = self.tip()
+        publisher = publication.Publisher(self.repo, self.control)
+        source = self.git('rev-parse', 'HEAD')
+        with patch.object(publisher, 'finish', side_effect=publication.Stopped('Synthetic local interruption')):
+            with self.assertRaises(publication.Stopped):
+                publisher.publish(source)
+        after = self.tip()
+        self.assertNotEqual(after, before)
+        self.assertEqual(self.git('rev-parse', publication.PUBLIC), before)
+        publisher.publish(source)
+        self.assertEqual(self.tip(), after)
+        self.assertEqual(self.git('rev-parse', publication.PUBLIC), after)
+        self.assertFalse((self.control / 'pending.json').exists())
+
+    def test_concurrent_publish_is_stopped(self):
+        publisher = publication.Publisher(self.repo, self.control)
+        with publisher.lock():
+            self.assert_stopped(self.run_git('push'), self.tip())
+
+    def test_foreign_destination_is_rejected(self):
+        before = self.tip()
+        self.git('config', 'remote.origin.pushurl', 'kda-publish::' + str(self.root / 'other.git'))
+        self.assert_stopped(self.run_git('push'), before)
+
+    def test_reviewed_text_transform_is_applied_without_changing_private_file(self):
+        original = self.git('rev-parse', 'HEAD:notes.txt')
+        (self.repo / 'notes.txt').write_text('Reviewed public content\n')
+        reviewed = self.git('hash-object', '-w', 'notes.txt')
+        (self.repo / 'notes.txt').write_text('Updated public content\n')
+        self.config['translations']['notes.txt'] = {'original': original, 'reviewed': reviewed}
+        self.save_config()
+        result = self.run_git('push')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repo / 'notes.txt').read_text(), 'Updated public content\n')
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':notes.txt'), 'Reviewed public content')
+
+    def test_local_pre_push_mode_accepts_only_the_selected_head(self):
+        source = self.git('rev-parse', 'HEAD')
+        args = [sys.executable, '-B', str(self.control / 'auto_publish.py'), '--pre-push', 'origin', 'kda-publish::' + str(self.remote)]
+        valid = f'HEAD {source} {publication.MAIN} {publication.ZERO}\n'
+        result = subprocess.run(args, cwd=self.repo, env=self.env, input=valid, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = subprocess.run(args, cwd=self.repo, env=self.env, input=valid.replace(source, self.tip()), capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_remote_race_does_not_overwrite_other_publication(self):
+        before = self.tip()
+        publisher = publication.Publisher(self.repo, self.control)
+        source = self.git('rev-parse', 'HEAD')
+        original_git = publication.git
+        other = []
+
+        def race(repo, *args, **kwargs):
+            if 'push' in args and Path(repo).name == 'transport.git':
+                neutral = dict(self.env, GIT_AUTHOR_NAME='KDBX AI Contributors', GIT_AUTHOR_EMAIL='contributors@kdbx-ai.invalid',
+                               GIT_COMMITTER_NAME='KDBX AI Contributors', GIT_COMMITTER_EMAIL='contributors@kdbx-ai.invalid')
+                tree = self.git('--git-dir=' + str(self.remote), 'rev-parse', before + '^{tree}')
+                new = self.run_git('--git-dir=' + str(self.remote), 'commit-tree', tree, '-p', before, '-m', 'Other public snapshot', env=neutral).stdout.strip()
+                self.git('--git-dir=' + str(self.remote), 'update-ref', publication.MAIN, new, before)
+                other.append(new)
+            return original_git(repo, *args, **kwargs)
+
+        with patch.object(publication, 'git', side_effect=race), self.assertRaises(publication.Stopped):
+            publisher.publish(source)
+        self.assertEqual(self.tip(), other[0])
+        self.assertEqual(self.git('rev-parse', publication.PUBLIC), before)
+
+    def test_missing_publication_controls_are_retained(self):
+        path = self.repo / 'enforcement.txt'
+        path.write_text('Reviewed publication control\n')
+        blob = self.git('hash-object', '-w', str(path))
+        path.unlink()
+        self.config['required_files'] = {'enforcement.txt': blob}
+        self.config['mutable'].append('enforcement.txt')
+        self.save_config()
+        result = self.run_git('push')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':enforcement.txt'), 'Reviewed publication control')
+
+    def test_changed_publication_controls_stop_upload(self):
+        before = self.tip()
+        path = self.repo / 'enforcement.txt'
+        path.write_text('Reviewed publication control\n')
+        blob = self.git('hash-object', '-w', str(path))
+        self.config['required_files'] = {'enforcement.txt': blob}
+        self.config['mutable'].append('enforcement.txt')
+        self.save_config()
+        path.write_text('Disabled controls\n')
+        self.commit()
+        self.assert_stopped(self.run_git('push'), before)
+
+    def test_unrelated_candidate_is_rejected_before_upload(self):
+        before = self.tip()
+        original_prepare = publication.prepare
+
+        def unrelated(transport, *args, **kwargs):
+            result = original_prepare(transport, *args, **kwargs)
+            tree = publication.oid(transport, result['commit'] + '^{tree}')
+            neutral = dict(self.env, GIT_AUTHOR_NAME='KDBX AI Contributors', GIT_AUTHOR_EMAIL='contributors@kdbx-ai.invalid',
+                           GIT_COMMITTER_NAME='KDBX AI Contributors', GIT_COMMITTER_EMAIL='contributors@kdbx-ai.invalid')
+            result['commit'] = subprocess.check_output(['git', '-C', str(transport), 'commit-tree', tree, '-m', 'Unrelated snapshot'], env=neutral).decode().strip()
+            return result
+
+        publisher = publication.Publisher(self.repo, self.control)
+        with patch.object(publication, 'prepare', side_effect=unrelated), self.assertRaises(publication.Stopped):
+            publisher.publish(self.git('rev-parse', 'HEAD'))
+        self.assertEqual(self.tip(), before)
+        self.assertEqual(self.git('rev-parse', publication.PUBLIC), before)
+
+    def test_caller_git_environment_cannot_supply_private_alternates_or_config(self):
+        before = self.tip()
+        self.env.update(GIT_ALTERNATE_OBJECT_DIRECTORIES=str(self.repo / '.git/objects'),
+                        GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='url.file:///unconfigured/.insteadOf',
+                        GIT_CONFIG_VALUE_0=str(self.remote))
+        result = self.run_git('push')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.tip(), before)
+        self.assertNotEqual(self.run_git('--git-dir=' + str(self.remote), 'cat-file', '-e', self.private_blob,
+                                        env=publication.environment()).returncode, 0)
+
+    def test_incomplete_protocol_batch_stops_without_upload(self):
+        before = self.tip()
+        args = [sys.executable, '-B', str(self.control / 'auto_publish.py'), 'origin', str(self.remote)]
+        transcript = 'capabilities\nlist for-push\npush HEAD:' + publication.MAIN + '\n'
+        result = subprocess.run(args, cwd=self.repo, env=self.env, input=transcript, capture_output=True, text=True)
+        self.assert_stopped(result, before)
+
+    def test_archive_substitution_never_expands_private_commit_metadata(self):
+        self.config['mutable'].append('.gitattributes')
+        self.save_config()
+        (self.repo / '.gitattributes').write_text('notes.txt export-subst\n')
+        (self.repo / 'notes.txt').write_text('$Format:%H$\n')
+        self.commit()
+        result = self.run_git('push')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':notes.txt'), '$Format:%H$')
+
+    def test_repeated_preparation_produces_the_same_public_commit(self):
+        publisher = publication.Publisher(self.repo, self.control)
+        source = self.git('rev-parse', 'HEAD')
+        first = publisher.publish(source, dry_run=True)
+        self.assertEqual(publisher.publish(source, dry_run=True), first)
+        self.assertEqual(self.tip(), first[0])
+
+
+if __name__ == '__main__':
+    unittest.main()

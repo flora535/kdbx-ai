@@ -24,7 +24,9 @@ def prepare(repo, payload, policy_path, scanner, parent=None, include_readme=Fal
         environment['GIT_INDEX_FILE'] = str(Path(temporary) / 'index')
 
         def git(*args, data=None):
-            return subprocess.check_output(['git', '-C', str(repo), *args], env=environment, input=data, stderr=subprocess.DEVNULL)
+            return subprocess.run(['git', '-C', str(repo), *args], env=environment, input=data,
+                                  stdin=subprocess.DEVNULL if data is None else None,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
 
         if parent:
             check(repo, parent)
@@ -48,7 +50,8 @@ def prepare(repo, payload, policy_path, scanner, parent=None, include_readme=Fal
         result = check(repo, commit, denied=[value.encode() for value in policy.get('identifiers', [])],
                        forbidden_objects=set(policy.get('forbidden_objects', [])))
         subprocess.run([str(scanner.resolve()), 'git', str(repo), '--log-opts=' + commit,
-                        '--redact', '--ignore-gitleaks-allow', '--no-banner'], env=environment, check=True)
+                        '--redact', '--ignore-gitleaks-allow', '--no-banner'], env=environment, check=True, cwd=repo,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return result
 
 
