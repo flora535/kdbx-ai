@@ -102,7 +102,7 @@ class Publisher:
                 raise Stopped('Another snapshot publication is running.') from None
             yield
 
-    def remote_tip(self):
+    def remote_tip(self, *, dry_run=False, verified_tip=None):
         # Never use the private repository's URL rewrites or credential settings.
         with tempfile.TemporaryDirectory(prefix='kda-remote-check-') as temporary:
             folder = Path(temporary)
@@ -111,21 +111,51 @@ class Publisher:
             output = git(folder / 'lookup.git', '-c', 'credential.helper=', '-c',
                          'credential.helper=!gh auth git-credential', 'ls-remote', self.target)
         refs = dict((ref, value) for value, ref in (line.split() for line in output.decode().splitlines()))
-        # Release tags are created separately. Never let a normal push create,
-        # move or silently accept one pointing outside reviewed public history.
-        approved = self.config.get('release_tags', {})
+        self.verify_tags(refs, dry_run=dry_run, verified_tip=verified_tip)
+        return refs[MAIN]
+
+    def verify_tags(self, refs, *, dry_run=False, verified_tip=None):
+        # Pin newly approved releases locally. A moved or missing pin is fatal.
+        receipt = self.control / 'verified-tags.json'
+        pinned = json.loads(receipt.read_text()) if receipt.exists() else {}
+        approved = {**pinned, **self.config.get('release_tags', {})}
+        tip = verified_tip or oid(self.repo, PUBLIC)
         extra = {name: value for name, value in refs.items() if name not in {'HEAD', MAIN}}
-        if MAIN not in refs or extra != approved:
+        if MAIN not in refs or any(extra.get(name) != commit for name, commit in approved.items()):
             raise Stopped('The destination contains unexpected refs.')
         for name, commit in extra.items():
             if (not re.fullmatch(r'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+', name)
                     or not re.fullmatch('[0-9a-f]{40}', commit)):
                 raise Stopped('Invalid release tag.')
-            git(self.repo, 'merge-base', '--is-ancestor', commit, PUBLIC)
+            if name not in approved:
+                if self.target != f'https://github.com/{REPOSITORY}.git':
+                    raise Stopped('Unexpected release tag.')
+                self.verify_release(name.removeprefix('refs/tags/'), commit)
+                if refs[MAIN] != tip:
+                    # Synchronization checks ancestry again after verifying the remote chain.
+                    continue
+                pinned[name] = commit
+            git(self.repo, 'merge-base', '--is-ancestor', commit, tip)
             version = tomllib.loads(git(self.repo, 'show', commit + ':Cargo.toml').decode())['package']['version']
             if name != 'refs/tags/v' + version:
                 raise Stopped('Release tag does not match its public version.')
-        return refs[MAIN]
+        if not dry_run and extra != approved and refs[MAIN] == tip:
+            atomic_json(receipt, pinned)
+
+    def verify_release(self, tag, commit):
+        release = self.lookup('releases/tags/' + tag)
+        marker = re.escape(f'[Release checks](https://github.com/{REPOSITORY}/actions/runs/')
+        runs = re.findall(marker + r'([1-9][0-9]*)\)', release.get('body') or '')
+        if (release['draft'] or release['prerelease'] or release['tag_name'] != tag or len(runs) != 1):
+            raise Stopped('Unverified release.')
+        endpoint = 'actions/runs/' + runs[0]
+        run = self.lookup(endpoint)
+        if (run['head_sha'] != commit or run['head_branch'] != 'main' or run['event'] != 'workflow_dispatch'
+                or run['path'] != '.github/workflows/cloud-release.yml' or run['conclusion'] != 'success'):
+            raise Stopped('Mismatched release run.')
+        jobs = self.lookup(endpoint + '/jobs')['jobs']
+        if [j['conclusion'] for j in jobs if j['name'] == f'Approve {tag} for production'] != ['success']:
+            raise Stopped('Missing production approval.')
 
     def preflight(self, source=None):
         source = source or oid(self.repo, 'HEAD')
@@ -256,7 +286,7 @@ class Publisher:
             git(self.repo, 'bundle', 'unbundle', bundle)
 
     def sync(self, source, dry_run=False):
-        parent, tip = oid(self.repo, PUBLIC), self.remote_tip()
+        parent, tip = oid(self.repo, PUBLIC), self.remote_tip(dry_run=dry_run)
         if parent == tip:
             return source
         if dry_run:
@@ -291,7 +321,7 @@ class Publisher:
                           'user.email=contributors@kdbx-ai.invalid', 'commit-tree', tree, '-p', source,
                           '-m', 'Sync verified KeePassXC ' + json.loads(expected[upstream.LOCK])['version']).decode().strip()
         self.preflight(updated)
-        if self.remote_tip() != tip or oid(self.repo, PUBLIC) != parent:
+        if self.remote_tip(verified_tip=tip) != tip or oid(self.repo, PUBLIC) != parent:
             raise Stopped('Public main changed during synchronization. Retry.')
         self.clean_main(source)
         # A restart after the fast-forward merges the identical tree and only finishes the refs.
@@ -341,7 +371,7 @@ class Publisher:
                 # No alternates, private refs or private ancestors are available to send-pack.
                 if (transport / 'objects/info/alternates').exists():
                     raise Stopped('The public transport must be isolated.')
-                actual = self.remote_tip()
+                actual = self.remote_tip(dry_run=dry_run)
                 if actual != parent:
                     raise Stopped('Remote main differs from the checked public tip.')
                 if oid(self.repo, PUBLIC) != parent or oid(self.repo, 'HEAD') != source:

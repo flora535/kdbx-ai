@@ -348,6 +348,34 @@ class AutomaticPushTests(unittest.TestCase):
         self.git('--git-dir=' + str(self.remote), 'update-ref', '-d', tag)
         self.assert_stopped(self.run_git('push'), current)
 
+    def test_cloud_release_must_be_approved_and_pins_cannot_move(self):
+        publisher = publication.Publisher(self.repo, self.control)
+        publisher.target = f'https://github.com/{publication.REPOSITORY}.git'
+        sha = self.tip()
+        tag = 'refs/tags/v0.5.1'
+        refs = {publication.MAIN: sha, tag: sha}
+        endpoint = 'actions/runs/710'
+        responses = {
+            'releases/tags/v0.5.1': dict(tag_name='v0.5.1', prerelease=False, draft=False,
+                body=f'[Release checks](https://github.com/{publication.REPOSITORY}/{endpoint})'),
+            endpoint: dict(head_sha=sha, head_branch='main', event='workflow_dispatch',
+                           path='.github/workflows/cloud-release.yml', conclusion='success'),
+            endpoint + '/jobs': {'jobs': [dict(name='Approve v0.5.1 for production', conclusion='skipped')]},
+        }
+        with patch.object(publisher, 'lookup', side_effect=responses.__getitem__):
+            with self.assertRaises(publication.Stopped):
+                publisher.verify_tags(refs)
+            responses[endpoint + '/jobs']['jobs'][0]['conclusion'] = 'success'
+            with patch.dict(responses[endpoint], head_sha='f' * 40), self.assertRaises(publication.Stopped):
+                publisher.verify_tags(refs)
+            publisher.verify_tags(refs, dry_run=True)
+            self.assertFalse((self.control / 'verified-tags.json').exists())
+            publisher.verify_tags(refs)
+        with patch.object(publisher, 'lookup', side_effect=AssertionError):
+            publisher.verify_tags(refs)
+            with self.assertRaises(publication.Stopped):
+                publisher.verify_tags({publication.MAIN: sha, tag: 'e' * 40})
+
     def test_force_tags_deletion_and_multiple_refs_are_rejected(self):
         before = self.tip()
         self.git('tag', 'v0.5.1')
