@@ -1,0 +1,195 @@
+name: Cloud release
+run-name: ${{ inputs.publish && 'Request release approval' || 'Rehearse release' }} · ${{ github.ref_name }}
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Request production approval after checks pass
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: cloud-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && github.repository == 'flora535/kdbx-ai'
+    runs-on: ubuntu-24.04
+    outputs:
+      baseline: ${{ steps.plan.outputs.baseline }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/cloud_release.py plan
+      - name: Verify public history before building
+        run: |
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          python3 scripts/check_public_snapshot.py --ref "$GITHUB_SHA" --gitleaks "$RUNNER_TEMP/gitleaks"
+
+  linux:
+    needs: plan
+    uses: ./.github/workflows/linux.yml
+    with:
+      candidate_sha: ${{ github.sha }}
+
+  macos:
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 100
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: '0.13.1'
+      - name: Compile and test the Rust frontend
+        run: |
+          uv sync --frozen --group test
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          cargo build --locked --release
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Build fresh native binaries with the locked sources
+        run: |
+          bash keepassxc/build.sh
+      - name: Run isolated tests with synthetic vaults
+        run: |
+          if [[ $(jq -r .version keepassxc/upstream.json) == 2.7.* ]]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install qt@5
+          fi
+          bash keepassxc/build.sh --test
+          uv run python -m unittest discover -s tests -p 'test_*.py'
+          node --test tests/chrome-guard.test.mjs tests/chrome-login.test.mjs
+          uv run --with playwright==1.65.3 python tests/smoke_form.py
+          uv run --with playwright==1.65.3 python tests/smoke_mac_native.py --child build/keepassxc-test/kdbx-ai-mac-broker-test
+      - name: Sign, package and inspect the standalone macOS archive
+        run: |
+          uv run python scripts/sign_macos.py target/release/kda
+          uv run python scripts/sign_macos.py build/kdbx-ai-vault
+          version=$(uv run python -c 'from kdbx_ai import __version__; print(__version__)')
+          uv run python scripts/package_release.py --cli target/release/kda --child build/kdbx-ai-vault --output dist --version "$version" --commit "$GITHUB_SHA"
+          uv run python scripts/cloud_release.py macos-arm64
+      - name: Test signed-core isolation and password rotation
+        run: |
+          security create-keychain -p synthetic-keychain "$RUNNER_TEMP/test.keychain-db"
+          security unlock-keychain -p synthetic-keychain "$RUNNER_TEMP/test.keychain-db"
+          security default-keychain -d user -s "$RUNNER_TEMP/test.keychain-db"
+          security list-keychains -d user -s "$RUNNER_TEMP/test.keychain-db"
+          uv run python tests/smoke_keychain_macos.py --child build/keepassxc-test/kdbx-ai-keychain-test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-macos-arm64
+          path: dist/*macos-arm64.tar.gz*
+          if-no-files-found: error
+          retention-days: 30
+
+  accept:
+    needs: [plan, macos]
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      BASELINE: ${{ needs.plan.outputs.baseline }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-macos-arm64
+          path: dist
+      - name: Verify the packaged candidate and previous production release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          previous="kdbx-ai-${BASELINE#v}-macos-arm64.tar.gz"
+          gh release download "$BASELINE" -R "$GITHUB_REPOSITORY" --dir baseline --pattern "$previous" --pattern "$previous.sha256"
+          for dir in baseline dist; do
+            (cd "$dir" && shasum -a 256 -c *.sha256 && tar -xzf *.tar.gz)
+            bin=("$dir"/kdbx-ai-*-macos-arm64)
+            "${bin[0]}/kda" verify "${bin[0]}"
+            codesign --verify --strict "${bin[0]}/kda"
+            codesign --verify --strict "${bin[0]}/libexec/kdbx-ai-vault"
+          done
+          test "$(jq -r .commit dist/*/release.json)" = "$GITHUB_SHA"
+          test "v$(jq -r .version dist/*/release.json)" = "$TAG"
+      - name: Real install, pause, resume, two independent Keychain grants and upgrade
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fixtures"
+          "$RUNNER_TEMP/fixtures/bin/pip" install -q pykeepass==4.2.0
+          "$RUNNER_TEMP/fixtures/bin/python" tests/create_release_vaults.py
+          sudo chown root:wheel /usr/local/bin
+          sudo chmod 755 /usr/local/bin
+          keychain="$RUNNER_TEMP/acceptance.keychain-db"
+          security create-keychain -p synthetic-keychain "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p synthetic-keychain "$keychain"
+          security default-keychain -d user -s "$keychain"
+          security list-keychains -d user -s "$keychain"
+          args=(--output build/acceptance-recording)
+          if [[ "$(jq -r .native_version baseline/*/release.json)" != "$(jq -r .native_version dist/*/release.json)" ]]; then
+            args+=(--expect-core-change)
+          fi
+          python3 tests/smoke_rust_macos.py --package baseline/kdbx-ai-*-macos-arm64 \
+            --update-archive "$PWD"/dist/*.tar.gz \
+            --existing-vault "$RUNNER_TEMP/existing vault.kdbx" --second-vault "$RUNNER_TEMP/work vault.kdbx" "${args[@]}"
+          test "v$(jq -r .updated_version build/acceptance-recording/verified.json)" = "$TAG"
+          test "$(jq -r .native_sha256 build/acceptance-recording/verified.json)" = "$(jq -r '.files["libexec/kdbx-ai-vault"]' dist/*/release.json)"
+
+  review:
+    needs: [linux, accept]
+    runs-on: ubuntu-24.04
+    outputs:
+      assets: ${{ steps.verify.outputs.assets }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - id: verify
+        run: python3 scripts/cloud_release.py review
+
+  publish:
+    name: Approve ${{ needs.plan.outputs.tag }} for production
+    if: success() && inputs.publish && github.ref == 'refs/heads/main'
+    needs: [plan, review]
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Verify owner approval and publish the accepted bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_ASSETS: ${{ needs.review.outputs.assets }}
+          BASELINE: ${{ needs.plan.outputs.baseline }}
+        run: python3 scripts/cloud_release.py publish

@@ -1,8 +1,7 @@
-name: Build and release
+name: Build and test
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -62,7 +61,7 @@ jobs:
       BOOTSTRAP: ${{ inputs.bootstrap }}
       KDA_VERSION: ${{ inputs.acceptance_tag }}
       BREW_ACCEPTANCE: ${{ inputs.homebrew }}
-      KDA_HOMEBREW_FORMULA: ${{ vars.KDA_HOMEBREW_FORMULA || 'flora535/tap/kdbx-ai' }}
+      KDA_HOMEBREW_FORMULA: ${{ vars.KDA_HOMEBREW_FORMULA || 'flora535/kda/kdbx-ai' }}
       TAP_BASELINE: ${{ inputs.tap_baseline }}
       MULTI_VAULT: ${{ inputs.multi_vault }}
     steps:
@@ -155,28 +154,3 @@ jobs:
           name: macos-release-install-recording
           path: build/acceptance-recording/
           if-no-files-found: warn
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: dist
-      - name: Prepare release draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
-            [ "$draft" = true ] || { echo 'Refusing to replace an already published release.'; exit 1; }
-            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256
-          else
-            gh release create "$GITHUB_REF_NAME" install.sh dist/*.tar.gz dist/*.sha256 --verify-tag --draft --title "KDBX AI $GITHUB_REF_NAME" --notes 'Read-only KDBX automation for macOS arm64 and Ubuntu 24.04 x86_64. Mac packages are built locally. See the README for installation and authorization.'
-          fi

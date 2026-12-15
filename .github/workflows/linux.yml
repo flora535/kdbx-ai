@@ -48,6 +48,7 @@ jobs:
           cargo build --release --locked
           cargo test --locked
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        if: github.event_name != 'workflow_dispatch'
         id: native-cache
         with:
           path: |
@@ -71,6 +72,7 @@ jobs:
         run: |
           version=$(uv run python -c 'from kdbx_ai import __version__; print(__version__)')
           uv run python scripts/package_release.py --cli target/release/kda --wheel dist/kdbx_ai-"$version"-py3-none-any.whl --child build/kdbx-ai-vault --output dist --version "$version" --commit "$BUILD_COMMIT"
+          uv run python scripts/cloud_release.py linux-x86_64-ubuntu24.04
       - name: Verify Linux installation and systemd isolation
         env:
           GITHUB_TOKEN: ${{ github.token }}
