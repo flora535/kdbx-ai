@@ -10,6 +10,8 @@ When your agent hits a sign-in page, you usually have to take over or give it yo
 - **Sign in.** Your agent passes the vault and entry IDs to `kda login`. KDBX AI fills and submits the form on a site you've configured, then reports the result without printing the credentials.
 - **Continue in the same tab.** On macOS, `--handoff codex` temporarily disables the Codex Chrome extension during sign-in. KDBX AI checks the page before handing the tab back to Codex.
 
+**The KDBX AI Chrome extension is still in development.** On macOS, you need it for browser sign-in. You can search your vaults without it.
+
 > [!IMPORTANT]
 > An agent that can inspect the page's DOM can read the page contents, **including a password while it's in a form field**, even when you see only dots. The Codex handoff pauses only the Codex extension. Other browser tools may still have access. After sign-in, the agent can read private pages and take actions as you.
 
@@ -40,7 +42,7 @@ Run `kda` to open the setup wizard.
 
 1. Choose an existing `.kdbx` file or create a new vault.
 2. Enter its master password to authorize background unlock through Keychain.
-3. For browser logins, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked**. Select `/Library/Application Support/KDBX AI/extension`.
+3. To try the Chrome extension (still in development), open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked**. Select `/Library/Application Support/KDBX AI/extension`.
 
 If you stop before finishing, run `kda` again to resume. To connect another vault, choose **Add a vault** from the ready screen.
 
