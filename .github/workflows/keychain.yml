@@ -1,0 +1,34 @@
+name: Keychain continuity
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'flora535/kdbx-ai' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Set up an isolated Keychain and two synthetic vaults
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fixtures"
+          "$RUNNER_TEMP/fixtures/bin/pip" install -q pykeepass==4.2.0
+          "$RUNNER_TEMP/fixtures/bin/python" tests/create_release_vaults.py
+          sudo chown root:wheel /usr/local/bin
+          sudo chmod 755 /usr/local/bin
+          keychain="$RUNNER_TEMP/acceptance.keychain-db"
+          security create-keychain -p synthetic-keychain "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p synthetic-keychain "$keychain"
+          security default-keychain -d user -s "$keychain"
+          security list-keychains -d user -s "$keychain"
+      - name: Upgrade KeePassXC 2.7.11 to 2.7.12 with an ephemeral signing identity
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 tests/continuity_macos.py

@@ -101,24 +101,40 @@ bool readFile(const QString& path, QByteArray& bytes, int limit) {
 } // namespace
 
 QByteArray macGrantAccount(const QString& vault) {
-    // A newly signed core cannot replace the previous core's ACL unattended.
-    // Keep a separate grant for each vault and signed executable, including rollback.
-    static const QByteArray codeHash = [] {
+    // The ACL enforces the designated requirement. Namespace grants by the
+    // same leaf certificate and broker ID so a new signer cannot replace them.
+    static const QByteArray identity = [] {
         SecCodeRef self = nullptr;
         CFDictionaryRef info = nullptr;
         QByteArray hash;
         if (SecCodeCopySelf(kSecCSDefaultFlags, &self) == errSecSuccess
-            && SecCodeCopySigningInformation(self, kSecCSDefaultFlags, &info) == errSecSuccess) {
-            const auto value = static_cast<CFDataRef>(CFDictionaryGetValue(info, kSecCodeInfoUnique));
-            if (value && CFGetTypeID(value) == CFDataGetTypeID())
-                hash = QByteArray(reinterpret_cast<const char*>(CFDataGetBytePtr(value)), int(CFDataGetLength(value)));
+            && SecCodeCopySigningInformation(self, kSecCSSigningInformation, &info) == errSecSuccess) {
+            auto chain = static_cast<CFArrayRef>(CFDictionaryGetValue(info, kSecCodeInfoCertificates));
+            auto identifier = CFDictionaryGetValue(info, kSecCodeInfoIdentifier);
+            if (chain && CFArrayGetCount(chain) > 0) {
+                if (identifier && CFEqual(identifier, CFSTR("com.kdbx-ai.broker"))) {
+                    auto leaf = (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0);
+                    CFDataRef der = SecCertificateCopyData(leaf);
+                    if (der) {
+                        hash = QByteArrayLiteral("com.kdbx-ai.broker:") + QCryptographicHash::hash(
+                            QByteArray::fromRawData(reinterpret_cast<const char*>(CFDataGetBytePtr(der)),
+                                                    int(CFDataGetLength(der))), QCryptographicHash::Sha256);
+                        CFRelease(der);
+                    }
+                }
+            } else {
+                // Ad hoc development binaries never share grants across builds.
+                auto value = static_cast<CFDataRef>(CFDictionaryGetValue(info, kSecCodeInfoUnique));
+                if (value && CFGetTypeID(value) == CFDataGetTypeID())
+                    hash = QByteArray(reinterpret_cast<const char*>(CFDataGetBytePtr(value)), int(CFDataGetLength(value)));
+            }
         }
         if (info) CFRelease(info);
         if (self) CFRelease(self);
         return hash;
     }();
-    if (codeHash.isEmpty() || vault.isEmpty()) return {};
-    return QCryptographicHash::hash(vault.toUtf8() + '\0' + codeHash, QCryptographicHash::Sha256).toHex();
+    if (identity.isEmpty() || vault.isEmpty()) return {};
+    return QCryptographicHash::hash(vault.toUtf8() + '\0' + identity, QCryptographicHash::Sha256).toHex();
 }
 
 bool loadMacPassword(const QByteArray& account, const QByteArray& policy, QString* password, QString* error, SecKeychainRef keychain) {

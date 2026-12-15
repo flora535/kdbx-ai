@@ -21,7 +21,7 @@ import time
 
 def record(package, output, update_archive=None, update_release=None, existing_vault=None,
            bootstrap_ref=None, brew=False, second_vault=None,
-           expect_core_change=False):
+           expect_core_change=False, expect_reuse=False):
     assert os.environ.get("GITHUB_ACTIONS") == "true", "Use a disposable macOS runner"
     assert not Path("/Library/Application Support/KDBX AI/runtime").exists(), "Fresh runtime required"
     subprocess.run(["sudo", "-n", "true"], check=True)
@@ -144,6 +144,9 @@ def record(package, output, update_archive=None, update_release=None, existing_v
             initial = json.loads((runtime / "release.json").read_text())
             assert initial["version"] == json.loads((package / "release.json").read_text())["version"]
             native_hash = hashlib.sha256((runtime / "libexec/kdbx-ai-vault").read_bytes()).hexdigest()
+            if expect_reuse:
+                assert second_vault and existing_vault and not expect_core_change
+                original_signer = signing_info(runtime / "libexec/kdbx-ai-vault")
             pause(2)
             key(b"\r")
             until("demo$ ")
@@ -260,6 +263,23 @@ def record(package, output, update_archive=None, update_release=None, existing_v
                 assert updated["native_version"] != initial["native_version"]
                 assert updated_native_hash != native_hash
                 assert set(reauthorized_ids) == set(vault_ids), "Every independent grant must be reauthorized"
+            elif expect_reuse:
+                assert updated["version"] != initial["version"]
+                assert updated_native_hash != native_hash and not reauthorized
+                assert updated_native_hash == updated["files"]["libexec/kdbx-ai-vault"]
+                signer = signing_info(child)
+                assert original_signer[0] == signer[0] and original_signer[1] != signer[1]
+                # Do not let a live agent or a cached master password mask a failed upgrade.
+                for path, vault_id in zip([existing_vault, second_vault], vault_ids):
+                    subprocess.run([child, "--mac-check", path, support / "sites.json",
+                                    support / "native-host.key", vault_id], check=True, timeout=20)
+                command("launchctl kickstart -k gui/$(id -u)/com.kdbx-ai.agent")
+                until("demo$ "); pause(3)
+                fresh = json.loads(subprocess.check_output(["kda", "entries", "--query", "Shared account"]))
+                assert not fresh["partial"] and {v["vault_id"] for v in fresh["entries"]} == set(vault_ids)
+                print("Keychain reuse verified in fresh processes for both vaults.",
+                      initial["native_version"], "->", updated["native_version"],
+                      "CDHashes", original_signer[1], signer[1], "signer SHA256", signer[0], flush=True)
             else:
                 assert updated["native_version"] == initial["native_version"]
                 assert updated_native_hash == native_hash
@@ -350,6 +370,18 @@ def record(package, output, update_archive=None, update_release=None, existing_v
                 os.waitpid(pid, 0)
 
 
+def signing_info(child):
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        prefix = Path(tmp) / "cert"
+        signature = subprocess.run(["codesign", "-dvvv", "--extract-certificates=" + str(prefix), child],
+                                   capture_output=True, check=True)
+        leaf = Path(str(prefix) + "0").read_bytes()
+        rule = f'identifier "com.kdbx-ai.broker" and certificate leaf = H"{hashlib.sha1(leaf).hexdigest()}"'
+        subprocess.run(["codesign", "--verify", "--strict", "-R", "=" + rule, child], check=True)
+        return hashlib.sha256(leaf).hexdigest(), re.search(rb"^CDHash=([a-f0-9]+)$", signature.stderr, re.M)[1].decode()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", type=Path, required=True)
@@ -361,6 +393,7 @@ if __name__ == "__main__":
     parser.add_argument("--bootstrap-ref")
     parser.add_argument("--brew", action="store_true")
     parser.add_argument("--expect-core-change", action="store_true")
+    parser.add_argument("--expect-reuse", action="store_true")
     args = parser.parse_args()
     record(args.package, args.output, args.update_archive, args.update_release, args.existing_vault,
-           args.bootstrap_ref, args.brew, args.second_vault, args.expect_core_change)
+           args.bootstrap_ref, args.brew, args.second_vault, args.expect_core_change, args.expect_reuse)
