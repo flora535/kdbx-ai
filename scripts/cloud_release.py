@@ -98,7 +98,7 @@ def guard(commit):
     return previous["tag_name"]
 
 
-def publish(folder, commit, assets):
+def authorize(commit, assets):
     require(os.environ["EXPECTED_ASSETS"] == json.dumps(assets, sort_keys=True), "changed_after_acceptance")
     require(guard(commit) == os.environ["BASELINE"], "baseline_changed")
     run = str(int(os.environ["GITHUB_RUN_ID"]))
@@ -106,6 +106,34 @@ def publish(folder, commit, assets):
     require(any(review["state"].lower() == "approved" and review["user"]["login"] == REPOSITORY.split("/")[0]
                 and any(env["name"] == "production" for env in review["environments"]) for review in reviews),
             "owner_approval_required")
+    return run
+
+
+def sign_approved(folder, commit, assets):
+    from macos_identity import signing_identity
+    from sign_macos import sign
+    from scripts.package_release import build_artifact
+
+    # Neither gh nor any subprocess inherits the long-lived environment secret.
+    secret = os.environ.pop("KDA_MACOS_IDENTITY")
+    fingerprint = os.environ["KDA_CERT_SHA256"]
+    require(secret and re.fullmatch("[0-9a-f]{64}", fingerprint), "missing_signing_identity")
+    authorize(commit, assets)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = checked_archive(folder / ARCHIVES[MACOS], Path(tmp), expected_platform=MACOS)
+        cli, core = root / "kda", root / "libexec/kdbx-ai-vault"
+        with signing_identity(secret, fingerprint) as identity:
+            sign(cli, identity)
+            sign(core, identity)
+        build_artifact(None, core, folder, VERSION, commit, MACOS, cli=cli)
+    signed = inventory(folder, commit, [MACOS, LINUX])
+    changed = {name for name in signed if signed[name] != assets[name]}
+    require(changed == {ARCHIVES[MACOS], ARCHIVES[MACOS] + ".sha256"}, "unexpected_signing_changes")
+    return signed
+
+
+def publish(folder, commit, assets):
+    run = authorize(commit, assets)
     # Never edit a published release or replace a tag. Retry only this run's draft.
     ref = "refs/tags/" + TAG
     matches = [r for r in api("git/matching-refs/tags/" + TAG) if r["ref"] == ref]
@@ -118,7 +146,8 @@ def publish(folder, commit, assets):
         notes = (f"### Homebrew on Apple Silicon\n\n```sh\nbrew install flora535/kda/kdbx-ai\nkda\n```\n\n"
                  f"### Shell installer\n\n```sh\ncurl -fsSL {BASE}/releases/download/{TAG}/install.sh | bash\n```\n\n"
                  "macOS 13+ on Apple Silicon or Ubuntu 24.04 x86_64 with Python 3.12. "
-                 "macOS binaries are ad hoc signed and not notarized. The tap updates after publication.\n\n" + marker)
+                 "macOS binaries use a project signing certificate without Apple notarization. "
+                 "The tap updates after publication.\n\n" + marker)
         gh("release", "create", TAG, "-R", REPOSITORY, "--draft", "--verify-tag", "--target", commit,
            "--title", "KDBX AI " + TAG, "--notes", notes)
 
@@ -155,7 +184,9 @@ def main(mode):
     assets = inventory(folder, commit, platforms)
     if mode == "publish":
         publish(folder, commit, assets)
-    elif mode == "review":
+    elif mode in {"review", "sign"}:
+        if mode == "sign":
+            assets = sign_approved(folder, commit, assets)
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             print("assets=" + json.dumps(assets, sort_keys=True), file=out)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:

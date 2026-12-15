@@ -1,0 +1,46 @@
+name: Verify macOS upgrade
+description: Install the published version and verify the candidate with two independent vaults.
+runs:
+  using: composite
+  steps:
+    - name: Verify the packaged candidate and previous production release
+      shell: bash
+      run: |
+        set -euo pipefail
+        previous="kdbx-ai-${BASELINE#v}-macos-arm64.tar.gz"
+        gh release download "$BASELINE" -R "$GITHUB_REPOSITORY" --dir baseline --pattern "$previous" --pattern "$previous.sha256"
+        for dir in baseline dist; do
+          (cd "$dir" && shasum -a 256 -c *.sha256 && tar -xzf *.tar.gz)
+          bin=("$dir"/kdbx-ai-*-macos-arm64)
+          "${bin[0]}/kda" verify "${bin[0]}"
+          codesign --verify --strict "${bin[0]}/kda"
+          codesign --verify --strict "${bin[0]}/libexec/kdbx-ai-vault"
+        done
+        test "$(jq -r .commit dist/*/release.json)" = "$GITHUB_SHA"
+        test "v$(jq -r .version dist/*/release.json)" = "$TAG"
+    - name: Real install, pause, resume, two independent Keychain grants and upgrade
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m venv "$RUNNER_TEMP/fixtures"
+        "$RUNNER_TEMP/fixtures/bin/pip" install -q pykeepass==4.2.0
+        "$RUNNER_TEMP/fixtures/bin/python" tests/create_release_vaults.py
+        sudo chown root:wheel /usr/local/bin
+        sudo chmod 755 /usr/local/bin
+        keychain="$RUNNER_TEMP/acceptance.keychain-db"
+        security create-keychain -p synthetic-keychain "$keychain"
+        security set-keychain-settings -lut 21600 "$keychain"
+        security unlock-keychain -p synthetic-keychain "$keychain"
+        security default-keychain -d user -s "$keychain"
+        security list-keychains -d user -s "$keychain"
+        args=(--output build/acceptance-recording)
+        if [[ "$SIGNED" == true && "$BASELINE" != v0.5.2 ]]; then
+          args+=(--expect-reuse)
+        elif ! cmp -s baseline/*/libexec/kdbx-ai-vault dist/*/libexec/kdbx-ai-vault; then
+          args+=(--expect-core-change)
+        fi
+        python3 tests/smoke_rust_macos.py --package baseline/kdbx-ai-*-macos-arm64 \
+          --update-archive "$PWD"/dist/*.tar.gz \
+          --existing-vault "$RUNNER_TEMP/existing vault.kdbx" --second-vault "$RUNNER_TEMP/work vault.kdbx" "${args[@]}"
+        test "v$(jq -r .updated_version build/acceptance-recording/verified.json)" = "$TAG"
+        test "$(jq -r .native_sha256 build/acceptance-recording/verified.json)" = "$(jq -r '.files["libexec/kdbx-ai-vault"]' dist/*/release.json)"

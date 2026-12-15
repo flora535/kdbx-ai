@@ -241,7 +241,7 @@ def record(package, output, update_archive=None, update_release=None, existing_v
             reauthorized_ids = []
             while until_any(["KDBX master password:", "Background unlock is ready"]) == "KDBX master password:":
                 assert not termios.tcgetattr(fd)[3] & termios.ECHO
-                assert expect_core_change, "Unchanged native core must retain Keychain access"
+                assert expect_core_change, "The trusted update unexpectedly requested a master password"
                 policy_ids = re.findall(rb'"vault_id":\s*"([a-f0-9]{32})"', transcript)
                 selected = policy_ids[-1].decode()
                 assert selected in vault_ids and selected not in reauthorized_ids
@@ -260,15 +260,16 @@ def record(package, output, update_archive=None, update_release=None, existing_v
             updated = json.loads((runtime / "release.json").read_text())
             updated_native_hash = hashlib.sha256((runtime / "libexec/kdbx-ai-vault").read_bytes()).hexdigest()
             if expect_core_change:
-                assert updated["native_version"] != initial["native_version"]
                 assert updated_native_hash != native_hash
                 assert set(reauthorized_ids) == set(vault_ids), "Every independent grant must be reauthorized"
             elif expect_reuse:
                 assert updated["version"] != initial["version"]
-                assert updated_native_hash != native_hash and not reauthorized
+                assert not reauthorized
                 assert updated_native_hash == updated["files"]["libexec/kdbx-ai-vault"]
                 signer = signing_info(child)
-                assert original_signer[0] == signer[0] and original_signer[1] != signer[1]
+                assert original_signer[0] == signer[0]
+                if updated["native_version"] != initial["native_version"]:
+                    assert updated_native_hash != native_hash and original_signer[1] != signer[1]
                 # Do not let a live agent or a cached master password mask a failed upgrade.
                 for path, vault_id in zip([existing_vault, second_vault], vault_ids):
                     subprocess.run([child, "--mac-check", path, support / "sites.json",

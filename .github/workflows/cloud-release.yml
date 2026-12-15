@@ -112,48 +112,17 @@ jobs:
         with:
           name: release-macos-arm64
           path: dist
-      - name: Verify the packaged candidate and previous production release
+      - uses: ./.github/actions/accept-macos
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          previous="kdbx-ai-${BASELINE#v}-macos-arm64.tar.gz"
-          gh release download "$BASELINE" -R "$GITHUB_REPOSITORY" --dir baseline --pattern "$previous" --pattern "$previous.sha256"
-          for dir in baseline dist; do
-            (cd "$dir" && shasum -a 256 -c *.sha256 && tar -xzf *.tar.gz)
-            bin=("$dir"/kdbx-ai-*-macos-arm64)
-            "${bin[0]}/kda" verify "${bin[0]}"
-            codesign --verify --strict "${bin[0]}/kda"
-            codesign --verify --strict "${bin[0]}/libexec/kdbx-ai-vault"
-          done
-          test "$(jq -r .commit dist/*/release.json)" = "$GITHUB_SHA"
-          test "v$(jq -r .version dist/*/release.json)" = "$TAG"
-      - name: Real install, pause, resume, two independent Keychain grants and upgrade
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/fixtures"
-          "$RUNNER_TEMP/fixtures/bin/pip" install -q pykeepass==4.2.0
-          "$RUNNER_TEMP/fixtures/bin/python" tests/create_release_vaults.py
-          sudo chown root:wheel /usr/local/bin
-          sudo chmod 755 /usr/local/bin
-          keychain="$RUNNER_TEMP/acceptance.keychain-db"
-          security create-keychain -p synthetic-keychain "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p synthetic-keychain "$keychain"
-          security default-keychain -d user -s "$keychain"
-          security list-keychains -d user -s "$keychain"
-          args=(--output build/acceptance-recording)
-          if [[ "$(jq -r .native_version baseline/*/release.json)" != "$(jq -r .native_version dist/*/release.json)" ]]; then
-            args+=(--expect-core-change)
-          fi
-          python3 tests/smoke_rust_macos.py --package baseline/kdbx-ai-*-macos-arm64 \
-            --update-archive "$PWD"/dist/*.tar.gz \
-            --existing-vault "$RUNNER_TEMP/existing vault.kdbx" --second-vault "$RUNNER_TEMP/work vault.kdbx" "${args[@]}"
-          test "v$(jq -r .updated_version build/acceptance-recording/verified.json)" = "$TAG"
-          test "$(jq -r .native_sha256 build/acceptance-recording/verified.json)" = "$(jq -r '.files["libexec/kdbx-ai-vault"]' dist/*/release.json)"
+          SIGNED: 'false'
+
+  continuity:
+    needs: plan
+    uses: ./.github/workflows/keychain.yml
 
   review:
-    needs: [linux, accept]
+    needs: [linux, accept, continuity]
     runs-on: ubuntu-24.04
     outputs:
       assets: ${{ steps.verify.outputs.assets }}
@@ -169,12 +138,77 @@ jobs:
       - id: verify
         run: python3 scripts/cloud_release.py review
 
-  publish:
+  sign:
     name: Approve ${{ needs.plan.outputs.tag }} for production
     if: success() && inputs.publish && github.ref == 'refs/heads/main'
     needs: [plan, review]
-    runs-on: ubuntu-24.04
+    runs-on: macos-15
     environment: production
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      assets: ${{ steps.sign.outputs.assets }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Sign only the approved candidate
+        id: sign
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          EXPECTED_ASSETS: ${{ needs.review.outputs.assets }}
+          BASELINE: ${{ needs.plan.outputs.baseline }}
+          KDA_MACOS_IDENTITY: ${{ secrets.KDA_MACOS_IDENTITY }}
+          KDA_CERT_SHA256: ${{ vars.KDA_CERT_SHA256 }}
+        run: python3 scripts/cloud_release.py sign
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signed-macos-arm64
+          path: dist/*macos-arm64.tar.gz*
+          if-no-files-found: error
+          retention-days: 7
+
+  signed-accept:
+    needs: [plan, sign]
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      BASELINE: ${{ needs.plan.outputs.baseline }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: signed-macos-arm64
+          path: dist
+      - name: Match the signed archive to the approval run
+        env:
+          EXPECTED_ASSETS: ${{ needs.sign.outputs.assets }}
+        run: |
+          for asset in dist/*; do
+            digest=$(jq -er --arg key "${asset##*/}" '.[$key]' <<< "$EXPECTED_ASSETS")
+            echo "$digest  $asset" | shasum -a 256 -c -
+          done
+      - uses: ./.github/actions/accept-macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: 'true'
+
+  publish:
+    needs: [plan, sign, signed-accept]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
@@ -184,12 +218,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          pattern: release-*
-          merge-multiple: true
+          name: signed-macos-arm64
           path: dist
-      - name: Verify owner approval and publish the accepted bytes
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-linux-x86_64-ubuntu24.04
+          path: dist
+      - name: Recheck owner approval and publish only the verified signed bytes
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_ASSETS: ${{ needs.review.outputs.assets }}
+          EXPECTED_ASSETS: ${{ needs.sign.outputs.assets }}
           BASELINE: ${{ needs.plan.outputs.baseline }}
         run: python3 scripts/cloud_release.py publish
