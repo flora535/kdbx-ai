@@ -100,7 +100,32 @@ bool readFile(const QString& path, QByteArray& bytes, int limit) {
 
 } // namespace
 
+QByteArray macGrantAccount(const QString& vault) {
+    // A newly signed core cannot replace the previous core's ACL unattended.
+    // Keep a separate grant for each vault and signed executable, including rollback.
+    static const QByteArray codeHash = [] {
+        SecCodeRef self = nullptr;
+        CFDictionaryRef info = nullptr;
+        QByteArray hash;
+        if (SecCodeCopySelf(kSecCSDefaultFlags, &self) == errSecSuccess
+            && SecCodeCopySigningInformation(self, kSecCSDefaultFlags, &info) == errSecSuccess) {
+            const auto value = static_cast<CFDataRef>(CFDictionaryGetValue(info, kSecCodeInfoUnique));
+            if (value && CFGetTypeID(value) == CFDataGetTypeID())
+                hash = QByteArray(reinterpret_cast<const char*>(CFDataGetBytePtr(value)), int(CFDataGetLength(value)));
+        }
+        if (info) CFRelease(info);
+        if (self) CFRelease(self);
+        return hash;
+    }();
+    if (codeHash.isEmpty() || vault.isEmpty()) return {};
+    return QCryptographicHash::hash(vault.toUtf8() + '\0' + codeHash, QCryptographicHash::Sha256).toHex();
+}
+
 bool loadMacPassword(const QByteArray& account, const QByteArray& policy, QString* password, QString* error, SecKeychainRef keychain) {
+    if (account.isEmpty()) {
+        *error = QStringLiteral("keychain authorization required");
+        return false;
+    }
     // Background tasks fail closed rather than opening a Keychain prompt.
     SecKeychainSetUserInteractionAllowed(false);
     UInt32 length = 0;
@@ -129,6 +154,7 @@ bool loadMacPassword(const QByteArray& account, const QByteArray& policy, QStrin
 
 bool storeMacPassword(const QByteArray& account, const QByteArray& policy, const QString& password,
                       SecKeychainRef keychain, bool refreshAccess) {
+    if (account.isEmpty()) return false;
     const QByteArray executable = QFile::encodeName(QCoreApplication::applicationFilePath());
     SecTrustedApplicationRef trusted = nullptr;
     SecAccessRef access = nullptr;
@@ -169,7 +195,8 @@ QJsonObject changeMacPassword(const QString& vault, SecKeychainRef keychain) {
     const auto failure = [](const char* code) {
         return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QString::fromLatin1(code)}};
     };
-    const QByteArray account = QCryptographicHash::hash(vault.toUtf8(), QCryptographicHash::Sha256).toHex();
+    const QByteArray account = macGrantAccount(vault);
+    if (account.isEmpty()) return failure("keychain_authorization_required");
     UInt32 length = 0;
     void* data = nullptr;
     const OSStatus found = SecKeychainFindGenericPassword(keychain, sizeof(SERVICE) - 1, SERVICE,
@@ -262,14 +289,15 @@ int runMacCommand(int argc, char** argv) {
         if (!document.isObject() || registry.size() != 2 || registry.value(QStringLiteral("version")) != QJsonValue(1)
             || !registry.value(QStringLiteral("vaults")).isArray()) return fail("invalid_vault_registry");
         VaultCollection vaults(registry.value(QStringLiteral("vaults")).toArray(), [bindingFor](const QString& path, const QString& id) {
-            const QByteArray account = QCryptographicHash::hash(path.toUtf8(), QCryptographicHash::Sha256).toHex();
+            const QByteArray account = macGrantAccount(path);
             const QByteArray policy = bindingFor(path, id);
             return [account, policy](QString* password, QString* error) { return loadMacPassword(account, policy, password, error); };
         });
         if (!vaults.valid()) return fail("invalid_vault_registry");
         return runMacBroker(vaults, config, pairKey, extensionId, QString::fromLocal8Bit(argv[5]));
     }
-    const QByteArray account = QCryptographicHash::hash(vault.toUtf8(), QCryptographicHash::Sha256).toHex();
+    const QByteArray account = macGrantAccount(vault);
+    if (account.isEmpty()) return fail("keychain_authorization_required");
     const QString vaultId = QString::fromLocal8Bit(argv[5]);
     static const QRegularExpression idPattern(QStringLiteral("\\A[a-f0-9]{32}\\z"));
     if (!idPattern.match(vaultId).hasMatch()) return fail("invalid_vault_id");

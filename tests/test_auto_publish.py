@@ -13,6 +13,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 import auto_publish as publication
+import upstream
 
 
 class AutomaticPushTests(unittest.TestCase):
@@ -45,7 +46,7 @@ class AutomaticPushTests(unittest.TestCase):
         self.git('config', 'push.followTags', 'false')
         self.control = self.repo / '.git/kda-publication'
         self.control.mkdir()
-        for name in ('auto_publish.py', 'publish_snapshot.py', 'check_public_snapshot.py'):
+        for name in ('auto_publish.py', 'publish_snapshot.py', 'check_public_snapshot.py', 'upstream.py'):
             shutil.copyfile(SCRIPTS / name, self.control / name)
         self.scanner = self.control / 'gitleaks'
         self.scanner.write_text('#!/bin/sh\nexit 0\n')
@@ -98,6 +99,111 @@ class AutomaticPushTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.tip(), before)
         self.assertEqual(self.git('rev-parse', publication.PUBLIC), before)
+
+    def cloud_fixture(self):
+        self.git('branch', '-m', 'main')
+        self.git('config', 'alias.sync-keepassxc', '!git-remote-kda-publish --sync-keepassxc')
+        files = {upstream.LOCK: json.dumps({'version': '2.7.12', 'sha256': '1' * 64}),
+                 'Cargo.toml': '[package]\nname = "kda"\nversion = "0.5.1"\n',
+                 'Cargo.lock': '[[package]]\nname = "kda"\nversion = "0.5.1"\n',
+                 'kdbx_ai/__init__.py': '__version__ = "0.5.1"\n',
+                 'keepassxc/core-version.txt': '0.5.0\n'}
+        for name, content in files.items():
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(content)
+        self.commit()
+        self.git('push')
+        self.base = self.tip()
+        self.private = self.git('rev-parse', 'HEAD')
+        stub = self.root / 'bin/gh'
+        stub.write_text('#!/bin/sh\nset -eu\n[ "$1" = api ]\ncase "$2" in */jobs) cat "$KDA_TEST_API/$2";; *) cat "$KDA_TEST_API/${2%/*}/info";; esac\n')
+        stub.chmod(0o700)
+        self.env['KDA_TEST_API'] = str(self.root / 'mock')
+        self.advance_cloud(*upstream.BOOTSTRAP[1:], '123')
+        self.config['freeze']['blobs'].append(self.git('--git-dir=' + str(self.remote), 'rev-parse',
+                                                       self.tip() + ':' + upstream.LOCK))
+        self.save_config()
+
+    def advance_cloud(self, release, digest, run):
+        parent = self.tip()
+        commit = upstream.candidate(self.remote, parent, release, digest, run, '1', '1767225600')
+        self.git('--git-dir=' + str(self.remote), 'update-ref', publication.MAIN, commit, parent)
+        root = Path(self.env['KDA_TEST_API']) / 'repos' / publication.REPOSITORY / 'actions/runs' / run / 'attempts'
+        (root / '1').mkdir(parents=True)
+        info = dict(id=int(run), run_attempt=1, path=upstream.WORKFLOW, head_branch='main', run_started_at='2026-01-01T00:00:00Z',
+                    head_sha=parent, event='schedule', conclusion='success')
+        (root / 'info').write_text(json.dumps(info))
+        self.jobs = root / '1/jobs'
+        self.jobs.write_text(json.dumps({'jobs': [dict(name=name, conclusion='success') for name in
+                                                   ('prepare', 'linux / build', 'macos', 'baseline', 'Publish ' + commit)]}))
+
+    def test_push_syncs_before_export_and_preserves_private_history(self):
+        self.cloud_fixture()
+        cloud = self.tip()
+        (self.repo / 'notes.txt').write_text('Parallel local work\n')
+        self.commit('Keep this message private')
+        private = self.git('rev-parse', 'HEAD')
+        self.git('push')
+        self.assertEqual(self.git('rev-parse', 'HEAD^'), private)
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'rev-parse', self.tip() + '^'), cloud)
+        self.assertEqual(self.git('rev-parse', 'HEAD^{tree}'), self.git('rev-parse', 'public^{tree}'))
+        self.assertEqual(self.git('show', 'public:notes.txt'), 'Parallel local work')
+        self.assertEqual(self.git('show', 'HEAD:keepassxc/core-version.txt'), '0.5.2')
+        self.assertNotEqual(self.run_git('--git-dir=' + str(self.remote), 'cat-file', '-e', private).returncode, 0)
+
+    def test_sync_multiple_updates_then_noop_and_reject_stale_branch(self):
+        self.cloud_fixture()
+        self.advance_cloud('2.8.1', '2' * 64, '124')
+        cloud = self.tip()
+        self.git('sync-keepassxc')
+        self.assertEqual(self.git('rev-parse', 'public'), cloud)
+        self.assertEqual(self.git('show', 'HEAD:keepassxc/core-version.txt'), '0.5.3')
+        synced = self.git('rev-parse', 'HEAD')
+        self.git('push')
+        self.git('sync-keepassxc')
+        self.assertEqual(self.git('rev-parse', 'HEAD'), synced)
+        self.git('switch', '-c', 'old-work', self.private)
+        self.assert_stopped(self.run_git('push'), cloud)
+
+    def test_sync_refuses_dirty_conflict_and_dry_run(self):
+        self.cloud_fixture()
+        self.assertNotEqual(self.run_git('push', '--dry-run').returncode, 0)
+        path = self.repo / 'keepassxc/core-version.txt'
+        path.write_text('0.5.9\n')
+        self.assertNotEqual(self.run_git('sync-keepassxc').returncode, 0)
+        self.commit()
+        before = self.git('show-ref')
+        self.assertNotEqual(self.run_git('push').returncode, 0)
+        self.assertEqual(self.git('show-ref'), before)
+        self.assertEqual(path.read_text(), '0.5.9\n')
+        self.assertEqual(self.git('rev-parse', 'public'), self.base)
+
+    def test_sync_rejects_incomplete_acceptance(self):
+        self.cloud_fixture()
+        self.jobs.write_text('{"jobs":[]}')
+        self.assertNotEqual(self.run_git('push').returncode, 0)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.private)
+        self.assertEqual(self.git('rev-parse', 'public'), self.base)
+
+    def test_sync_resumes_after_fast_forward_without_duplicate_commit(self):
+        self.cloud_fixture()
+        original = publication.git
+
+        def interrupted(repo, *args, **kwargs):
+            if args == ('update-ref', '--stdin'):
+                raise OSError('interrupted')
+            return original(repo, *args, **kwargs)
+
+        with patch.dict(os.environ, self.env), patch.object(publication, 'git', side_effect=interrupted):
+            with self.assertRaises(OSError):
+                publication.Publisher(self.repo, self.control).sync(self.private)
+        synced = self.git('rev-parse', 'HEAD')
+        self.assertNotEqual(synced, self.private)
+        self.assertEqual(self.git('rev-parse', 'public'), self.base)
+        self.git('sync-keepassxc')
+        self.assertEqual(self.git('rev-parse', 'HEAD'), synced)
+        self.assertEqual(self.git('rev-parse', 'public'), self.tip())
 
     def test_normal_push_squashes_private_history_and_updates_correct_tracking_oid(self):
         before, private = self.tip(), self.git('rev-parse', 'HEAD')
@@ -225,6 +331,22 @@ class AutomaticPushTests(unittest.TestCase):
         self.assertEqual(self.git('--git-dir=' + str(self.remote), 'ls-tree', publication.MAIN, 'README.md'), '')
         self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':notes.txt'), 'Updated public content')
         self.assertEqual((self.repo / 'notes.txt').read_text(), 'Uncommitted private note\n')
+
+    def test_pinned_public_tag_allows_normal_push_but_rejects_drift(self):
+        tag = 'refs/tags/v0.5.1'
+        initial = self.tip()
+        self.git('--git-dir=' + str(self.remote), 'update-ref', tag, initial)
+        self.assert_stopped(self.run_git('push'), initial)
+        self.config['release_tags'] = {tag: initial}
+        self.save_config()
+        self.git('push')
+        current = self.tip()
+        self.assertNotEqual(initial, current)
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'rev-parse', tag), initial)
+        self.git('--git-dir=' + str(self.remote), 'update-ref', tag, current)
+        self.assert_stopped(self.run_git('push'), current)
+        self.git('--git-dir=' + str(self.remote), 'update-ref', '-d', tag)
+        self.assert_stopped(self.run_git('push'), current)
 
     def test_force_tags_deletion_and_multiple_refs_are_rejected(self):
         before = self.tip()
@@ -377,6 +499,14 @@ class AutomaticPushTests(unittest.TestCase):
         result = self.run_git('push')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':notes.txt'), '$Format:%H$')
+
+    @patch('publish_snapshot.time.time', return_value=1767225678)
+    def test_export_uses_utc_day_not_private_commit_time(self, _clock):
+        self.git('config', 'user.name', 'Development contributor')
+        publisher = publication.Publisher(self.repo, self.control)
+        _, commit = publisher.publish(self.git('rev-parse', 'HEAD'))
+        self.assertEqual(self.git('show', '-s', '--format=%aI %cI', commit),
+                         '2026-01-01T00:00:00Z 2026-01-01T00:00:00Z')
 
     def test_repeated_preparation_produces_the_same_public_commit(self):
         publisher = publication.Publisher(self.repo, self.control)

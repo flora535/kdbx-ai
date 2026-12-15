@@ -9,6 +9,8 @@ on:
         type: string
       upstream_digest:
         type: string
+      upstream_timestamp:
+        type: string
 permissions:
   contents: read
 jobs:
@@ -33,6 +35,7 @@ jobs:
         env:
           UPSTREAM_VERSION: ${{ inputs.upstream_version }}
           UPSTREAM_DIGEST: ${{ inputs.upstream_digest }}
+          UPSTREAM_TIMESTAMP: ${{ inputs.upstream_timestamp }}
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
         run: python3 scripts/upstream.py checkout
       - name: Install native build dependencies (Linux)

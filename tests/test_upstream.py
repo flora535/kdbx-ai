@@ -62,7 +62,7 @@ class ReceiptTests(unittest.TestCase):
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Initial")
         self.base = self.git("rev-parse", "HEAD")
         self.commit = self.generate()
-        self.run = dict(id=123, run_attempt=1, path=up.WORKFLOW, event="workflow_dispatch",
+        self.run = dict(id=123, run_started_at="2026-01-01T00:00:00Z", run_attempt=1, path=up.WORKFLOW, event="workflow_dispatch",
                         head_sha=self.base, head_branch="main", conclusion="success")
         self.jobs = [dict(name=name, conclusion="success")
                      for name in ("prepare", "linux / build", "macos", "baseline", "Publish " + self.commit)]
@@ -71,7 +71,7 @@ class ReceiptTests(unittest.TestCase):
         return up.git(self.repo, *args).strip()
 
     def generate(self):
-        return up.candidate(self.repo, self.base, *up.BOOTSTRAP[1:], "123", "1")
+        return up.candidate(self.repo, self.base, *up.BOOTSTRAP[1:], "123", "1", "1767225600")
 
     def verify(self):
         responses = {"actions/runs/123/attempts/1": self.run,
@@ -95,7 +95,7 @@ class ReceiptTests(unittest.TestCase):
             self.verify()
 
     def test_foreign_run_or_wrong_parent_rejected(self):
-        for invalid in [dict(event="push"), dict(path="other"), dict(head_branch="other"),
+        for invalid in [dict(run_started_at="2026-01-02T00:00:00Z"), dict(event="push"), dict(path="other"), dict(head_branch="other"),
                         dict(head_sha=self.commit), dict(conclusion="failure"), dict(run_attempt=2)]:
             with patch.dict(self.run, invalid), self.assertRaises(ValueError):
                 self.verify()

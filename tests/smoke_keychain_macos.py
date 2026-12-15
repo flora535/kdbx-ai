@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -32,8 +34,8 @@ def exercise(child, work):
     vault.chmod(0o600)
     before = vault.read_bytes()
 
-    def run(operation, ok=True):
-        result = subprocess.run([str(child), operation, str(keychain), str(vault)], capture_output=True, timeout=20)
+    def run(operation, ok=True, executable=child):
+        result = subprocess.run([str(executable), operation, str(keychain), str(vault)], capture_output=True, timeout=20)
         assert OLD.encode() not in result.stdout and PASSWORD.encode() not in result.stdout, "master leaked"
         reply = json.loads(result.stdout)
         assert bool(reply.get("ok")) == ok and bool(result.returncode == 0) == ok, f"{operation}: {reply}"
@@ -57,6 +59,14 @@ def exercise(child, work):
         run("seed")
         assert preferences()[0] == original[0], "fixture changed the default Keychain"
         assert len(run("check")["entries"]) == 1
+        candidate = work / "next-core"
+        shutil.copy2(child, candidate)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "invalid.example.next-core",
+                        str(candidate)], check=True, capture_output=True)
+        assert run("check", ok=False, executable=candidate)["error"] == "keychain authorization required"
+        run("reauthorize", executable=candidate)
+        assert len(run("check", executable=candidate)["entries"]) == 1
+        assert len(run("check")["entries"]) == 1, "new core overwrote the previous grant"
         denied, status = rotate("wrong-password")
         assert status == 1 and denied["error"] == "vault_authentication_failed"
         assert vault.read_bytes() == before and len(run("check")["entries"]) == 1
@@ -89,7 +99,10 @@ return e==errSecInteractionNotAllowed||e==errSecAuthFailed||e==errSecUserCancele
         reader = work / "untrusted-reader"
         subprocess.run(["xcrun", "clang", str(reader_source), "-framework", "Security", "-framework", "CoreFoundation", "-o", str(reader)],
                        check=True, capture_output=True)
-        account = hashlib.sha256(str(vault.resolve()).encode()).hexdigest()
+        signature = subprocess.run(["codesign", "-dvvv", str(child)], capture_output=True, check=True)
+        cdhash = re.search(rb"^CDHash=([a-f0-9]+)$", signature.stderr, re.M)
+        assert cdhash, "missing native signing identity"
+        account = hashlib.sha256(os.fsencode(vault.resolve()) + b"\0" + bytes.fromhex(cdhash[1].decode())).hexdigest()
         denied = subprocess.run([str(reader), str(keychain), account], capture_output=True, timeout=20)
         assert denied.returncode == 0, "another executable read the Keychain item"
         assert len(run("lock-running")["entries"]) == 1, "running session failed after Keychain lock"

@@ -22,7 +22,8 @@ int main(int argc, char** argv) {
     const QString vault = QFileInfo(QString::fromLocal8Bit(argv[3])).canonicalFilePath();
     if (!QFileInfo(keychainPath).fileName().startsWith(QStringLiteral("isolated.keychain"))
         || !QFileInfo(keychainPath).absolutePath().contains(QStringLiteral("kdbx-keychain-smoke-"))) return 2;
-    const QByteArray account = QCryptographicHash::hash(vault.toUtf8(), QCryptographicHash::Sha256).toHex();
+    const QByteArray account = macGrantAccount(vault);
+    if (account.isEmpty()) return 2;
     const QByteArray policy = QCryptographicHash::hash(QByteArrayLiteral("synthetic-scope"), QCryptographicHash::Sha256).toHex();
     constexpr char KEYCHAIN_PASSWORD[] = "synthetic-keychain-only";
     SecKeychainRef keychain = nullptr;
@@ -40,7 +41,7 @@ int main(int argc, char** argv) {
     QJsonObject reply{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("fixture_failed")},
                       {QStringLiteral("status_code"), int(status)}};
     if (status == errSecSuccess) {
-        if (operation == QLatin1String("seed")) {
+        if (operation == QLatin1String("seed") || operation == QLatin1String("reauthorize")) {
             const bool saved = storeMacPassword(account, policy, QStringLiteral("synthetic-old-鍵"), keychain);
             reply = {{QStringLiteral("ok"), saved}};
         } else if (operation == QLatin1String("delete")) {

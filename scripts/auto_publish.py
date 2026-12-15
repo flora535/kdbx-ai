@@ -14,11 +14,13 @@ import tempfile
 import tomllib
 
 sys.dont_write_bytecode = True
-from check_public_snapshot import check
+from check_public_snapshot import REPOSITORY, check
 from publish_snapshot import prepare
+import upstream
 
 PUBLIC = 'refs/heads/public'
 MAIN = 'refs/heads/main'
+ANCHOR = 'refs/kda/last-core-sync'
 ZERO = '0' * 40
 
 
@@ -109,8 +111,20 @@ class Publisher:
             output = git(folder / 'lookup.git', '-c', 'credential.helper=', '-c',
                          'credential.helper=!gh auth git-credential', 'ls-remote', self.target)
         refs = dict((ref, value) for value, ref in (line.split() for line in output.decode().splitlines()))
-        if set(refs) - {'HEAD', MAIN} or MAIN not in refs:
+        # Release tags are created separately. Never let a normal push create,
+        # move or silently accept one pointing outside reviewed public history.
+        approved = self.config.get('release_tags', {})
+        extra = {name: value for name, value in refs.items() if name not in {'HEAD', MAIN}}
+        if MAIN not in refs or extra != approved:
             raise Stopped('The destination contains unexpected refs.')
+        for name, commit in extra.items():
+            if (not re.fullmatch(r'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+', name)
+                    or not re.fullmatch('[0-9a-f]{40}', commit)):
+                raise Stopped('Invalid release tag.')
+            git(self.repo, 'merge-base', '--is-ancestor', commit, PUBLIC)
+            version = tomllib.loads(git(self.repo, 'show', commit + ':Cargo.toml').decode())['package']['version']
+            if name != 'refs/tags/v' + version:
+                raise Stopped('Release tag does not match its public version.')
         return refs[MAIN]
 
     def preflight(self, source=None):
@@ -129,6 +143,9 @@ class Publisher:
         if (branch in freeze['branches'] or re.split(r'[-+]', version, 1)[0] == freeze['version']
                 or not set(commits).isdisjoint(git(self.repo, 'rev-list', source).decode().splitlines())):
             raise Stopped('This development line is frozen. No source was uploaded.')
+        anchor = git(self.repo, 'for-each-ref', '--format=%(objectname)', ANCHOR).decode().strip()
+        if anchor and anchor not in git(self.repo, 'rev-list', source).decode().splitlines():
+            raise Stopped('This branch predates a verified core update. Integrate local main first.')
         return source
 
     def export(self, source, folder):
@@ -139,7 +156,8 @@ class Publisher:
             info, raw_name = row.split(b'\t', 1)
             mode, kind, blob = info.decode().split()
             name = raw_name.decode()
-            if blob in self.config['freeze']['blobs']:
+            if blob in self.config['freeze']['blobs'] and not (
+                    name == upstream.LOCK and oid(self.repo, PUBLIC + ':' + name) == blob):
                 raise Stopped('Snapshot contains a frozen upgrade file. No source was uploaded.')
             if name in self.config['omit']:
                 continue
@@ -196,11 +214,101 @@ class Publisher:
         else:
             raise Stopped('The destination changed after an interrupted publication.')
 
+    @staticmethod
+    def lookup(endpoint):
+        return json.loads(subprocess.check_output(
+            ['gh', 'api', f'repos/{REPOSITORY}/{endpoint}'], env=environment(),
+            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60))
+
+    def clean_main(self, source):
+        if (oid(self.repo, 'HEAD') != source or git(self.repo, 'symbolic-ref', 'HEAD').strip() != MAIN.encode()
+                or git(self.repo, 'status', '--porcelain', '--untracked-files=normal')):
+            raise Stopped('A core update is waiting. Run git sync-keepassxc on a clean local main.')
+        for marker in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'):
+            path = git(self.repo, 'rev-parse', '--git-path', marker).decode().strip()
+            if (self.repo / path).exists():
+                raise Stopped('Finish the current Git operation before synchronizing.')
+
+    def import_verified(self, parent, tip):
+        # Fetch in a fresh database so negotiation cannot advertise any private commit.
+        with tempfile.TemporaryDirectory(prefix='kda-sync-') as temporary:
+            bare = Path(temporary) / 'public.git'
+            git(temporary, 'init', '--bare', '--template=', str(bare))
+            git(bare, '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential',
+                'fetch', '--no-tags', self.target, MAIN + ':' + MAIN)
+            if oid(bare, MAIN) != tip:
+                raise Stopped('Public main changed during synchronization. Retry.')
+            git(bare, 'merge-base', '--is-ancestor', parent, tip)
+            policy = json.loads(self.policy.read_text())
+            check(bare, tip, denied=[x.encode() for x in policy['identifiers']],
+                  forbidden_objects=set(policy['forbidden_objects']))
+            previous = parent
+            for commit in git(bare, 'rev-list', '--reverse', parent + '..' + tip).decode().splitlines():
+                upstream.verify_update(bare, previous, commit, self.lookup)
+                previous = commit
+            if previous != tip:
+                raise Stopped('Missing verified public update.')
+            subprocess.run([str(self.scanner), 'git', str(bare), '--log-opts=' + tip, '--redact',
+                            '--ignore-gitleaks-allow', '--no-banner'], env=environment(), cwd=bare,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            bundle = str(Path(temporary) / 'verified.bundle')
+            git(bare, 'bundle', 'create', bundle, MAIN)
+            git(self.repo, 'bundle', 'unbundle', bundle)
+
+    def sync(self, source, dry_run=False):
+        parent, tip = oid(self.repo, PUBLIC), self.remote_tip()
+        if parent == tip:
+            return source
+        if dry_run:
+            raise Stopped('Public main advanced. Run git sync-keepassxc before a dry run.')
+        self.clean_main(source)
+        try:
+            self.import_verified(parent, tip)
+        except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
+            raise Stopped('Public update or Actions acceptance could not be verified. Nothing was uploaded.') from None
+        try:
+            tree = git(self.repo, 'merge-tree', '--write-tree', '--merge-base=' + parent,
+                       source, tip).decode().strip()
+            changed = git(self.repo, 'diff', '--no-renames', '--name-only', '-z', source, tree).decode().split('\0')
+            if set(changed) - {'', *upstream.PATHS}:
+                raise ValueError('unexpected_path')
+            expected = upstream.files_at(self.repo, tip)
+            merged = upstream.files_at(self.repo, tree)
+            for path in upstream.PATHS:
+                if not git(self.repo, 'ls-tree', tree, '--', path).startswith(b'100644 blob '):
+                    raise ValueError('unexpected_mode')
+            version = expected['keepassxc/core-version.txt'].strip()
+            if (any(merged[p] != expected[p] for p in (upstream.LOCK, *upstream.VERSION_FILES[2:]))
+                    or tomllib.loads(merged['Cargo.toml'])['package']['version'] != version
+                    or [p['version'] for p in tomllib.loads(merged['Cargo.lock'])['package']
+                        if p['name'] == 'kda'] != [version]):
+                raise ValueError('inconsistent_version')
+        except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            raise Stopped('Core update conflicts with local changes. Resolve the version changes and retry git sync-keepassxc.') from None
+        updated = source
+        if tree != oid(self.repo, source + '^{tree}'):
+            updated = git(self.repo, '-c', 'user.name=KDBX AI Contributors', '-c',
+                          'user.email=contributors@kdbx-ai.invalid', 'commit-tree', tree, '-p', source,
+                          '-m', 'Sync verified KeePassXC ' + json.loads(expected[upstream.LOCK])['version']).decode().strip()
+        self.preflight(updated)
+        if self.remote_tip() != tip or oid(self.repo, PUBLIC) != parent:
+            raise Stopped('Public main changed during synchronization. Retry.')
+        self.clean_main(source)
+        # A restart after the fast-forward merges the identical tree and only finishes the refs.
+        if updated != source:
+            git(self.repo, 'merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', updated)
+        git(self.repo, 'update-ref', '--stdin', data=(
+            f'verify {MAIN} {updated}\nupdate {PUBLIC} {tip} {parent}\n'
+            f'update refs/remotes/origin/main {tip}\nupdate {ANCHOR} {updated}\n').encode())
+        print('Verified and synchronized public update ' + tip[:12], file=sys.stderr)
+        return updated
+
     def publish(self, source, dry_run=False):
         with self.lock():
             if not dry_run:
                 self.recover()
             self.preflight(source)
+            source = self.sync(source, dry_run)
             parent = oid(self.repo, PUBLIC)
             check(self.repo, parent)
             with tempfile.TemporaryDirectory(prefix='kda-publish-') as temporary:
@@ -326,6 +434,13 @@ def main():
         repo = git(Path.cwd(), 'rev-parse', '--show-toplevel').decode().strip()
         common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
         publisher = Publisher(repo, common / 'kda-publication')
+        if sys.argv[1:] == ['--sync-keepassxc']:
+            with publisher.lock():
+                publisher.recover()
+                source = publisher.preflight()
+                if publisher.sync(source) == source:
+                    print('Local source is up to date.')
+            return 0
         if len(sys.argv) == 4 and sys.argv[1] == '--pre-push':
             if sys.argv[2] != 'origin' or sys.argv[3] != 'kda-publish::' + publisher.target:
                 raise Stopped('Unconfigured publication destination.')

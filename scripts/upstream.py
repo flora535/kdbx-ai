@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import urllib.request
+from datetime import datetime
 
 UPSTREAM = "keepassxreboot/keepassxc"
 LOCK = "keepassxc/upstream.json"
@@ -15,7 +16,7 @@ VERSION_FILES = ("Cargo.toml", "Cargo.lock", "kdbx_ai/__init__.py", "keepassxc/c
 PATHS = (LOCK, *VERSION_FILES)
 BOOTSTRAP = ("2.7.12", "2.8.0", "ea44ba7ced55c8437eade22e6ed22b3c48950220a789d63f422b23c401f95db8")
 WORKFLOW = ".github/workflows/upstream.yml"
-IDENTITY = "KDBX AI Contributors <contributors@kdbx-ai.invalid> 946684800 +0000"
+IDENTITY = "KDBX AI Contributors <contributors@kdbx-ai.invalid>"
 MESSAGE = r"Update KeePassXC to ([0-9.]+) \(Actions ([1-9][0-9]*)/([1-9][0-9]*)\)\n"
 
 
@@ -67,7 +68,7 @@ def files_at(repo, ref):
     return {path: git(repo, "show", f"{ref}:{path}") for path in PATHS}
 
 
-def candidate(repo, base, release, digest, run, attempt):
+def candidate(repo, base, release, digest, run, attempt, timestamp):
     """Reproduce the exact commit in every job and again during local import."""
     if not re.fullmatch("[0-9a-f]{40}", base):
         raise ValueError("invalid_base")
@@ -84,7 +85,10 @@ def candidate(repo, base, release, digest, run, attempt):
             blob = git(repo, "hash-object", "-w", "--stdin", data=text.encode()).strip()
             git(repo, "update-index", "--cacheinfo", f"100644,{blob},{path}", index=index)
         tree = git(repo, "write-tree", index=index).strip()
-    raw = f"tree {tree}\nparent {base}\nauthor {IDENTITY}\ncommitter {IDENTITY}\n\n{message}"
+    if not re.fullmatch(r"[1-9][0-9]{9}", timestamp):
+        raise ValueError("invalid_timestamp")
+    identity = f"{IDENTITY} {timestamp} +0000"
+    raw = f"tree {tree}\nparent {base}\nauthor {identity}\ncommitter {identity}\n\n{message}"
     return git(repo, "hash-object", "-w", "-t", "commit", "--stdin", data=raw.encode()).strip()
 
 
@@ -95,11 +99,13 @@ def verify_update(repo, parent, commit, lookup):
         raise ValueError("not_an_upstream_snapshot")
     release, run, attempt = match.groups()
     digest = json.loads(git(repo, "show", commit + ":" + LOCK))["sha256"]
-    if candidate(repo, parent, release, digest, run, attempt) != commit:
+    timestamp = git(repo, "show", "-s", "--format=%at", commit).strip()
+    if candidate(repo, parent, release, digest, run, attempt, timestamp) != commit:
         raise ValueError("unexpected_snapshot_content")
     endpoint = f"actions/runs/{run}/attempts/{attempt}"
     info = lookup(endpoint)
-    if (info["path"] != WORKFLOW or info["head_sha"] != parent or info["head_branch"] != "main"
+    if (timestamp != run_timestamp(info) or info["path"] != WORKFLOW
+            or info["head_sha"] != parent or info["head_branch"] != "main"
             or info["event"] not in ("schedule", "workflow_dispatch") or info["conclusion"] != "success"
             or str(info["id"]) != run or str(info["run_attempt"]) != attempt):
         raise ValueError("unverified_workflow")
@@ -107,6 +113,11 @@ def verify_update(repo, parent, commit, lookup):
     for name in ("prepare", "linux / build", "baseline", "macos", "Publish " + commit):
         if [job["conclusion"] for job in jobs if job["name"] == name] != ["success"]:
             raise ValueError("acceptance_incomplete")
+
+
+def run_timestamp(info):
+    # Every job must reproduce the same commit even across a UTC midnight.
+    return str(int(datetime.fromisoformat(info["run_started_at"].replace("Z", "+00:00")).timestamp()))
 
 
 def discover(current, bootstrap):
@@ -146,12 +157,15 @@ def main(mode):
             print("Already tracking the latest stable release.")
             return
         release, digest = found
+        endpoint = f"repos/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}/attempts/{env['GITHUB_RUN_ATTEMPT']}"
+        timestamp = run_timestamp(json.loads(subprocess.check_output(["gh", "api", endpoint])))
     else:
         release, digest = env["UPSTREAM_VERSION"], env["UPSTREAM_DIGEST"]
-    sha = candidate(".", base, release, digest, env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"])
+        timestamp = env["UPSTREAM_TIMESTAMP"]
+    sha = candidate(".", base, release, digest, env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], timestamp)
     if mode == "prepare":
         with open(env["GITHUB_OUTPUT"], "a") as out:
-            print(f"sha={sha}\nversion={release}\ndigest={digest}", file=out)
+            print(f"sha={sha}\nversion={release}\ndigest={digest}\ntimestamp={timestamp}", file=out)
     elif mode == "checkout" and sha == env["EXPECTED_SHA"]:
         git(".", "checkout", "--detach", sha)
         if git(".", "status", "--porcelain", "--untracked-files=no"):

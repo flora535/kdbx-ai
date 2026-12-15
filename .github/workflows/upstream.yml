@@ -19,11 +19,15 @@ concurrency:
 jobs:
   prepare:
     if: ${{ vars.KDA_ENABLE_UPSTREAM == 'true' }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.candidate.outputs.sha }}
       version: ${{ steps.candidate.outputs.version }}
       digest: ${{ steps.candidate.outputs.digest }}
+      timestamp: ${{ steps.candidate.outputs.timestamp }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -42,6 +46,7 @@ jobs:
       candidate_sha: ${{ needs.prepare.outputs.sha }}
       upstream_version: ${{ needs.prepare.outputs.version }}
       upstream_digest: ${{ needs.prepare.outputs.digest }}
+      upstream_timestamp: ${{ needs.prepare.outputs.timestamp }}
 
   baseline:
     needs: prepare
@@ -53,6 +58,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          # Exercise the original path-only grants on the first 2.8 migration.
+          ref: ${{ inputs.bootstrap && '104724983b13cf9018e69ceff668a6ece804f657' || github.sha }}
           persist-credentials: false
       - name: Build the previous public snapshot for upgrade testing
         run: |
@@ -62,7 +69,7 @@ jobs:
           python3 scripts/sign_macos.py target/release/kda
           python3 scripts/sign_macos.py build/kdbx-ai-vault
           version=$(python3 -c 'from kdbx_ai import __version__; print(__version__)')
-          python3 scripts/package_release.py --cli target/release/kda --child build/kdbx-ai-vault --output dist --version "$version" --commit "$GITHUB_SHA"
+          python3 scripts/package_release.py --cli target/release/kda --child build/kdbx-ai-vault --output dist --version "$version" --commit "$(git rev-parse HEAD)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: upstream-mac-baseline
@@ -91,6 +98,7 @@ jobs:
         env:
           UPSTREAM_VERSION: ${{ needs.prepare.outputs.version }}
           UPSTREAM_DIGEST: ${{ needs.prepare.outputs.digest }}
+          UPSTREAM_TIMESTAMP: ${{ needs.prepare.outputs.timestamp }}
           EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
         run: python3 scripts/upstream.py checkout
       - run: uv sync --frozen --group test
@@ -155,6 +163,8 @@ jobs:
           security list-keychains -d user -s "$RUNNER_TEMP/upstream.keychain-db"
           (cd build/baseline && shasum -a 256 -c *.sha256 && tar -xzf *macos-arm64.tar.gz)
           uv run python tests/create_release_vaults.py
+      - name: Verify separate grants for different signed cores and password rotation
+        run: uv run python tests/smoke_keychain_macos.py --child build/keepassxc-test/kdbx-ai-keychain-test
       - name: Record real package upgrade and authorize each changed native grant
         run: |
           uv run python tests/smoke_rust_macos.py --package build/baseline/kdbx-ai-*-macos-arm64 --output build/upstream-recording --update-archive "$PWD"/dist/*macos-arm64.tar.gz --existing-vault "$RUNNER_TEMP/existing vault.kdbx" --second-vault "$RUNNER_TEMP/work vault.kdbx" --expect-core-change
@@ -170,6 +180,7 @@ jobs:
       EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
       UPSTREAM_VERSION: ${{ needs.prepare.outputs.version }}
       UPSTREAM_DIGEST: ${{ needs.prepare.outputs.digest }}
+      UPSTREAM_TIMESTAMP: ${{ needs.prepare.outputs.timestamp }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

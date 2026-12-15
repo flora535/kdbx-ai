@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 from check_public_snapshot import check
@@ -15,11 +16,14 @@ from check_public_snapshot import check
 def prepare(repo, payload, policy_path, scanner, parent=None, include_readme=False):
     repo, payload = repo.resolve(), payload.resolve()
     policy = json.loads(policy_path.read_text())
+    # Keep the public export date without disclosing a developer's commit
+    # time or time zone. Repeated preparations on the same UTC day agree.
+    date = f'@{int(time.time()) // 86400 * 86400} +0000'
     environment = {key: value for key, value in os.environ.items() if not key.startswith(('GIT_', 'GITLEAKS_'))}
     environment.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_NO_REPLACE_OBJECTS='1',
                        GIT_AUTHOR_NAME='KDBX AI Contributors', GIT_AUTHOR_EMAIL='contributors@kdbx-ai.invalid',
                        GIT_COMMITTER_NAME='KDBX AI Contributors', GIT_COMMITTER_EMAIL='contributors@kdbx-ai.invalid',
-                       GIT_AUTHOR_DATE='2000-01-01T00:00:00+0000', GIT_COMMITTER_DATE='2000-01-01T00:00:00+0000')
+                       GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
     with tempfile.TemporaryDirectory(prefix='kda-public-index-') as temporary:
         environment['GIT_INDEX_FILE'] = str(Path(temporary) / 'index')
 
