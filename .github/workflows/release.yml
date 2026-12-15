@@ -2,7 +2,9 @@ name: Build and test
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'docs/images/**.png', 'LICENSE']
   pull_request:
+    paths-ignore: ['**.md', 'docs/images/**.png', 'LICENSE']
   workflow_dispatch:
     inputs:
       mac_acceptance:
