@@ -31,6 +31,3 @@ __pycache__/
 .codex/
 .agents/
 .ccc/
-
-# Keep the unpublished README draft local until it is ready.
-/README.md

@@ -357,7 +357,7 @@ class Publisher:
                 local_policy = folder / 'private-policy.json'
                 local_policy.write_text(json.dumps(policy))
                 local_policy.chmod(0o600)
-                result = prepare(transport, payload, local_policy, self.scanner, parent=parent)
+                result = prepare(transport, payload, local_policy, self.scanner, parent=parent, include_readme=True)
                 candidate = result['commit']
                 if oid(transport, candidate + '^{tree}') == oid(transport, parent + '^{tree}'):
                     candidate = parent

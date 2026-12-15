@@ -57,7 +57,7 @@ class AutomaticPushTests(unittest.TestCase):
         self.commit()
         self.frozen = self.git('rev-parse', 'HEAD')
         self.git('switch', 'development')
-        self.config = {'destination': str(self.remote), 'omit': ['README.md'], 'translations': {},
+        self.config = {'destination': str(self.remote), 'omit': [], 'translations': {},
                        'scanner_sha256': hashlib.sha256(self.scanner.read_bytes()).hexdigest(),
                        'freeze': {'version': '0.6.0', 'branches': ['refs/heads/upgrade'],
                                   'commits': [self.frozen], 'blobs': [self.git('rev-parse', 'upgrade:core.txt')]}}
@@ -293,7 +293,7 @@ class AutomaticPushTests(unittest.TestCase):
 
     def test_private_identifier_blocks_upload_without_echoing_value(self):
         before = self.tip()
-        (self.repo / 'notes.txt').write_text('synthetic-private-marker\n')
+        (self.repo / 'README.md').write_text('synthetic-private-marker\n')
         self.commit()
         result = self.run_git('push')
         self.assert_stopped(result, before)
@@ -322,13 +322,16 @@ class AutomaticPushTests(unittest.TestCase):
         self.scanner.write_text('#!/bin/sh\nexit 1\n')
         self.assert_stopped(self.run_git('push'), before)
 
-    def test_root_readme_and_uncommitted_files_are_not_exported(self):
-        (self.repo / 'README.md').write_text('Private draft\n')
+    def test_only_committed_readme_is_exported(self):
+        readme = self.repo / 'README.md'
+        readme.write_text('# Public guide\n')
         self.commit()
+        readme.write_text('Private draft\n')
         (self.repo / 'notes.txt').write_text('Uncommitted private note\n')
         result = self.run_git('push')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'ls-tree', publication.MAIN, 'README.md'), '')
+        self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':README.md'), '# Public guide')
+        self.assertEqual(readme.read_text(), 'Private draft\n')
         self.assertEqual(self.git('--git-dir=' + str(self.remote), 'show', publication.MAIN + ':notes.txt'), 'Updated public content')
         self.assertEqual((self.repo / 'notes.txt').read_text(), 'Uncommitted private note\n')
 
