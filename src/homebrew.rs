@@ -218,7 +218,10 @@ impl Manager {
                 .env("HOMEBREW_NO_AUTO_UPDATE", "1")
                 .env("NONINTERACTIVE", "1"),
         )?;
-        if self.version()? == util::VERSION && crate::cli::ready() {
+        if self.version()? == util::VERSION
+            && crate::cli::service_status()?
+                .is_some_and(|r| r["ok"] == true && r["status"] == "ready")
+        {
             println!("KDBX AI {} is up to date.", util::VERSION);
             return Ok(());
         }

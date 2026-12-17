@@ -201,6 +201,30 @@ class Broker:
         if not isinstance(request, dict):
             raise Failure("invalid_request")
         operation = request.get("op")
+        if operation == "manage":
+            if set(request) != {"op", "args"} or not isinstance(request["args"], dict):
+                raise Failure("invalid_request")
+            args = request["args"]
+            # Linux tasks are short lived and each task closes its own vault.
+            if args == {"action": "close"}:
+                return {"ok": True, "status": "closed"}, None
+            if args.get("action") not in (
+                    "info", "verify", "backup", "groups", "list", "trash", "show", "history", "health",
+                    "operations", "operation", "mkdir", "move-group", "rename-group", "rmdir", "restore-group",
+                    "add", "edit", "move", "remove", "restore", "revert", "restore-password", "confirm", "reject",
+                    "prepare-register", "prepare-change"):
+                raise Failure("operation_not_allowed")
+            if self.config.get("connector_entry") and args.get("id") == self.config["connector_entry"]:
+                raise Failure("operation_not_allowed")
+            if args.get("action") in ("prepare-register", "prepare-change"):
+                raise Failure("chrome_required")
+            vault = Vault(self.config["child"], self.config["database"],
+                          unlock_fd=open_master(self.credentials, self.config.get("master_credential", "master")))
+            try:
+                vault.request("unlock")
+                return vault.request("manage", args=args), None
+            finally:
+                vault.close()
         if operation == "connector":
             return self.connector(request), None
         if operation == "status":
@@ -213,8 +237,7 @@ class Broker:
         if operation in ("login", "register"):
             entry = self.validate_login(request)
             return self.login(request, entry)
-        # Every write or unknown KDBX operation is refused here, before a child
-        # process or vault is opened.
+        # Only the management endpoint may initiate a vault mutation.
         raise Failure("operation_not_allowed")
 
     def connector(self, request):
@@ -313,7 +336,7 @@ class MultiBroker:
         if not isinstance(request, dict):
             raise Failure("invalid_request")
         op = request.get("op")
-        if not isinstance(op, str) or op not in {"status", "entries", "login", "register", "connector"}:
+        if not isinstance(op, str) or op not in {"status", "entries", "login", "register", "connector", "manage"}:
             raise Failure("operation_not_allowed")
         if op == "status" and set(request) != {"op"}:
             raise Failure("invalid_request")

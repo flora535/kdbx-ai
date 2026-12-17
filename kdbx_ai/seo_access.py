@@ -64,6 +64,11 @@ def mcp_call(config, method, params):
 
 def connector_request(request, config):
     name = request.get("connector")
+    from .service_credentials import KINDS, check_request
+    if not isinstance(name, str):
+        raise Failure("invalid_request")
+    if name in KINDS:
+        return check_request(request, config)
     if name == "bing":
         from .bing import connector_request as bing_request
         return bing_request(request, config.get("bing", {}), request_json)

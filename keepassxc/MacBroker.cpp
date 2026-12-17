@@ -4,13 +4,17 @@
  * This file is part of the kdbx-ai patch to KeePassXC 2.7.12.
  *
  * Each registered vault has its own native unlock session. This broker only
- * exposes metadata, login results and a paired Chrome bridge.  It never sends
+ * exposes management receipts, metadata, login results and a paired Chrome bridge.  It never sends
  * credentials, TOTP values, raw child errors or pairing material to stdout or
  * the public request socket.
  */
 
 #include "MacBroker.h"
 #include "VaultCollection.h"
+#ifdef KDA_MAC_VAULT_EVENTS
+#include "MacVaultEvents.h"
+#include "MacKeychain.h"
+#endif
 
 #include "ChildSession.h"
 
@@ -679,387 +683,10 @@ namespace
         return signedChromeParent(static_cast<pid_t>(peer)) && sameNativeCode(static_cast<pid_t>(peer));
     }
 
-    struct BrokerStep
-    {
-        QString url;
-        QString postUrl;
-        // Secret-bearing credential layout.  Never includes fixed_fields.
-        QVector<QPair<QString, QString>> fields;
-        // Public, non-secret values committed before the public handoff.
-        QVector<QPair<QString, QString>> fixedFields;
-        QString submit;
-        bool javascript = false;
-    };
-
-    struct BrokerSite
-    {
-        QVector<BrokerStep> steps;
-        QString mode = QStringLiteral("login");
-        QString successUrl;
-        QString successSelector;
-        QString host;
-        QSet<QString> entryIds;
-    };
-
-    bool asciiWithoutSpace(const QString& value)
-    {
-        for (const QChar c : value) {
-            if (c.unicode() > 0x7F || c.isSpace()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    struct UrlOrigin
-    {
-        QString scheme;
-        QString host;
-        int port = 0;
-    };
-
-    bool parseOrigin(const QString& value, UrlOrigin* origin)
-    {
-        if (!asciiWithoutSpace(value) || value.contains(QLatin1Char('\\')) || value.contains(QLatin1Char('#'))) {
-            return false;
-        }
-        const QUrl url(value, QUrl::StrictMode);
-        if (!url.isValid() || url.isRelative() || url.hasFragment() || !url.userInfo().isEmpty()) {
-            return false;
-        }
-        const int schemeEnd = value.indexOf(QStringLiteral("://"));
-        if (schemeEnd <= 0) {
-            return false;
-        }
-        int authorityEnd = schemeEnd + 3;
-        while (authorityEnd < value.size() && value.at(authorityEnd) != QLatin1Char('/')
-               && value.at(authorityEnd) != QLatin1Char('?') && value.at(authorityEnd) != QLatin1Char('#')) {
-            ++authorityEnd;
-        }
-        if (value.mid(schemeEnd + 3, authorityEnd - schemeEnd - 3).contains(QLatin1Char('@'))) {
-            return false;
-        }
-        const QString scheme = url.scheme().toLower();
-        const QString host = url.host().toLower();
-        if (host.isEmpty()) {
-            return false;
-        }
-        if (scheme == QStringLiteral("https")) {
-            // Standard secure origin.
-        } else if (scheme == QStringLiteral("http")) {
-            if (host != QStringLiteral("localhost") && host != QStringLiteral("127.0.0.1")) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-        int port = url.port(-1);
-        if (port == -1) {
-            port = scheme == QStringLiteral("https") ? 443 : 80;
-        }
-        if (port <= 0 || port > 65535) {
-            return false;
-        }
-        if (url.path().isEmpty() || !url.path().startsWith(QLatin1Char('/'))) {
-            return false;
-        }
-        origin->scheme = scheme;
-        origin->host = host;
-        origin->port = port;
-        return true;
-    }
-
-    bool pageUrl(const QString& value)
-    {
-        UrlOrigin origin;
-        return parseOrigin(value, &origin);
-    }
-
-    bool sameOrigin(const QString& left, const QString& right)
-    {
-        UrlOrigin first;
-        UrlOrigin second;
-        return parseOrigin(left, &first) && parseOrigin(right, &second) && first.scheme == second.scheme
-            && first.host == second.host && first.port == second.port;
-    }
-
-    bool validSelector(const QString& value)
-    {
-        return !value.isEmpty() && value.size() <= 512;
-    }
-
-    // Matches Python's len(str) semantics (code points, not UTF-16 units) so the
-    // same config is accepted or rejected by both sides.
-    int codePointLength(const QString& value)
-    {
-        int count = 0;
-        for (const QChar c : value) {
-            if (!c.isLowSurrogate()) {
-                ++count;
-            }
-        }
-        return count;
-    }
-
-    [[noreturn]] void invalidConfig()
-    {
-        fail("invalid_site_config");
-    }
-
-    QJsonValue requiredValue(const QJsonObject& object, const char* name)
-    {
-        const QString key = QString::fromLatin1(name);
-        if (!object.contains(key)) {
-            invalidConfig();
-        }
-        return object.value(key);
-    }
-
-    QString requiredString(const QJsonObject& object, const char* name)
-    {
-        const QJsonValue value = requiredValue(object, name);
-        if (!value.isString()) {
-            invalidConfig();
-        }
-        return value.toString();
-    }
-
-    bool layoutAllowed(const QVector<QSet<QString>>& layouts)
-    {
-        const QSet<QString> username{QStringLiteral("username")};
-        const QSet<QString> password{QStringLiteral("password")};
-        const QSet<QString> otp{QStringLiteral("otp")};
-        const QSet<QString> credentials = username | password;
-        if (layouts.size() == 1) {
-            return layouts.at(0) == credentials || layouts.at(0) == (credentials | otp);
-        }
-        if (layouts.size() == 2) {
-            return (layouts.at(0) == credentials && layouts.at(1) == otp)
-                || (layouts.at(0) == username && layouts.at(1) == password);
-        }
-        if (layouts.size() == 3) {
-            return layouts.at(0) == username && layouts.at(1) == password && layouts.at(2) == otp;
-        }
-        return false;
-    }
-
-    BrokerSite loadSite(const QJsonObject& object)
-    {
-        const QJsonValue stepsValue = requiredValue(object, "steps");
-        if (!stepsValue.isArray() || stepsValue.toArray().isEmpty()) {
-            invalidConfig();
-        }
-
-        BrokerSite site;
-        QVector<QSet<QString>> layouts;
-        QVector<QHash<QString, QString>> fieldSets;
-        for (const QJsonValue& stepValue : stepsValue.toArray()) {
-            if (!stepValue.isObject()) {
-                invalidConfig();
-            }
-            const QJsonObject stepObject = stepValue.toObject();
-            BrokerStep step;
-            step.url = requiredString(stepObject, "url");
-            step.postUrl = requiredString(stepObject, "post_url");
-            if (stepObject.contains(QStringLiteral("javascript"))) {
-                const QJsonValue javascript = stepObject.value(QStringLiteral("javascript"));
-                if (!javascript.isBool()) {
-                    invalidConfig();
-                }
-                step.javascript = javascript.toBool();
-            }
-            if (!pageUrl(step.url) || !pageUrl(step.postUrl)) {
-                invalidConfig();
-            }
-
-            const QJsonValue fieldsValue = requiredValue(stepObject, "fields");
-            if (!fieldsValue.isObject()) {
-                invalidConfig();
-            }
-            const QJsonObject fieldsObject = fieldsValue.toObject();
-            QSet<QString> names;
-            QHash<QString, QString> values;
-            for (auto iterator = fieldsObject.begin(); iterator != fieldsObject.end(); ++iterator) {
-                if (iterator.value().isNull()) {
-                    values.insert(iterator.key(), QString());
-                } else if (iterator.value().isString() && validSelector(iterator.value().toString())) {
-                    values.insert(iterator.key(), iterator.value().toString());
-                } else {
-                    invalidConfig();
-                }
-                names.insert(iterator.key());
-            }
-            layouts.append(names);
-            fieldSets.append(values);
-
-            if (stepObject.contains(QStringLiteral("submit"))) {
-                const QJsonValue submitValue = stepObject.value(QStringLiteral("submit"));
-                if (!submitValue.isNull()) {
-                    if (!submitValue.isString() || !validSelector(submitValue.toString())) {
-                        invalidConfig();
-                    }
-                    step.submit = submitValue.toString();
-                }
-            }
-            if (stepObject.contains(QStringLiteral("fixed_fields"))) {
-                const QJsonValue fixedValue = stepObject.value(QStringLiteral("fixed_fields"));
-                if (!fixedValue.isArray()) {
-                    invalidConfig();
-                }
-                QSet<QString> fixedSelectors;
-                for (const QJsonValue& fixedItem : fixedValue.toArray()) {
-                    if (!fixedItem.isObject()) {
-                        invalidConfig();
-                    }
-                    const QJsonObject fixed = fixedItem.toObject();
-                    // Python parity: the key set must be exactly {selector, value};
-                    // extra or missing keys are rejected, not ignored.
-                    const QStringList fixedKeys = fixed.keys();
-                    if (fixedKeys.size() != 2 || !fixedKeys.contains(QStringLiteral("selector"))
-                        || !fixedKeys.contains(QStringLiteral("value"))) {
-                        invalidConfig();
-                    }
-                    const QJsonValue selectorValue = fixed.value(QStringLiteral("selector"));
-                    const QJsonValue valueValue = fixed.value(QStringLiteral("value"));
-                    if (!selectorValue.isString() || !validSelector(selectorValue.toString())
-                        || !valueValue.isString()) {
-                        invalidConfig();
-                    }
-                    const QString value = valueValue.toString();
-                    const QString selector = selectorValue.toString();
-                    if (codePointLength(value) > 1000 || value.contains(QChar(0))
-                        || values.values().contains(selector) || fixedSelectors.contains(selector)) {
-                        invalidConfig();
-                    }
-                    fixedSelectors.insert(selector);
-                    step.fixedFields.append(qMakePair(selector, value));
-                }
-            }
-            site.steps.append(step);
-        }
-        if (!layoutAllowed(layouts)) {
-            invalidConfig();
-        }
-        static const QStringList canonicalFields{
-            QStringLiteral("username"), QStringLiteral("password"), QStringLiteral("otp")};
-        for (int index = 0; index < fieldSets.size(); ++index) {
-            for (const QString& name : canonicalFields) {
-                if (fieldSets.at(index).contains(name)) {
-                    site.steps[index].fields.append(qMakePair(name, fieldSets.at(index).value(name)));
-                }
-            }
-        }
-
-        site.successUrl = requiredString(object, "success_url");
-        site.successSelector = requiredString(object, "success_selector");
-        if (!pageUrl(site.successUrl) || !validSelector(site.successSelector)) {
-            invalidConfig();
-        }
-        if (!sameOrigin(site.successUrl, site.steps.first().url)) {
-            invalidConfig();
-        }
-        for (const auto& step : site.steps) {
-            if (!sameOrigin(site.successUrl, step.url) || !sameOrigin(site.successUrl, step.postUrl)) {
-                invalidConfig();
-            }
-            if (step.url == site.successUrl) {
-                invalidConfig();
-            }
-        }
-
-        if (object.contains(QStringLiteral("mode"))) {
-            const QJsonValue modeValue = object.value(QStringLiteral("mode"));
-            if (!modeValue.isString()
-                || (modeValue.toString() != QStringLiteral("login")
-                    && modeValue.toString() != QStringLiteral("register"))) {
-                invalidConfig();
-            }
-            site.mode = modeValue.toString();
-        }
-
-        if (object.contains(QStringLiteral("entry_ids"))) {
-            const QJsonValue entryIdsValue = object.value(QStringLiteral("entry_ids"));
-            if (!entryIdsValue.isArray()) {
-                invalidConfig();
-            }
-            static const QRegularExpression entryPattern(QStringLiteral("\\A[a-f0-9]{32}\\z"));
-            for (const QJsonValue& entryId : entryIdsValue.toArray()) {
-                const auto grant = entryId.toObject();
-                const auto vault = grant.value(QStringLiteral("vault_id")).toString();
-                const auto entry = grant.value(QStringLiteral("entry_id")).toString();
-                if (grant.size() != 2 || !entryPattern.match(vault).hasMatch() || !entryPattern.match(entry).hasMatch()) invalidConfig();
-                site.entryIds.insert(vault + QLatin1Char(':') + entry);
-            }
-        }
-
-        UrlOrigin origin;
-        parseOrigin(site.steps.first().url, &origin);
-        site.host = origin.host;
-        return site;
-    }
-
-    QHash<QString, BrokerSite> loadSites(const QByteArray& bytes)
-    {
-        static const QRegularExpression sitePattern(QStringLiteral("\\A[a-z0-9][a-z0-9-]{0,63}\\z"));
-        QJsonParseError parseError;
-        const QJsonDocument document = QJsonDocument::fromJson(bytes, &parseError);
-        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-            invalidConfig();
-        }
-        QHash<QString, BrokerSite> sites;
-        const QJsonObject root = document.object();
-        for (auto iterator = root.begin(); iterator != root.end(); ++iterator) {
-            if (!sitePattern.match(iterator.key()).hasMatch() || !iterator.value().isObject()) {
-                invalidConfig();
-            }
-            sites.insert(iterator.key(), loadSite(iterator.value().toObject()));
-        }
-        return sites;
-    }
-
     bool validExtensionId(const QString& value)
     {
         static const QRegularExpression pattern(QStringLiteral("\\A[a-p]{32}\\z"));
         return pattern.match(value).hasMatch();
-    }
-
-    QJsonObject browserConfig(const BrokerSite& site)
-    {
-        QJsonArray steps;
-        for (const BrokerStep& step : site.steps) {
-            QJsonObject fields;
-            for (const auto& field : step.fields) {
-                fields.insert(field.first, field.second);
-            }
-            QJsonArray fixedFields;
-            for (const auto& field : step.fixedFields) {
-                fixedFields.append(QJsonObject{{QStringLiteral("selector"), field.first},
-                                               {QStringLiteral("value"), field.second}});
-            }
-            steps.append(QJsonObject{{QStringLiteral("url"), step.url},
-                                     {QStringLiteral("post_url"), step.postUrl},
-                                     {QStringLiteral("fields"), fields},
-                                     {QStringLiteral("fixed_fields"), fixedFields},
-                                     {QStringLiteral("submit"), step.submit},
-                                     {QStringLiteral("javascript"), step.javascript}});
-        }
-        return QJsonObject{{QStringLiteral("protocol"), 7},
-                           {QStringLiteral("mode"), site.mode},
-                           {QStringLiteral("steps"), steps},
-                           {QStringLiteral("success_url"), site.successUrl},
-                           {QStringLiteral("success_selector"), site.successSelector}};
-    }
-
-    QJsonObject beginMessage(const QString& job, const QString& siteId, const BrokerSite& site, bool showLogin,
-                             bool keepTimeoutPage, const QString& handoff)
-    {
-        return QJsonObject{{QStringLiteral("op"), QStringLiteral("begin")},
-                           {QStringLiteral("id"), job},
-                           {QStringLiteral("site"), siteId},
-                           {QStringLiteral("config"), browserConfig(site)},
-                           {QStringLiteral("show_login"), showLogin},
-                           {QStringLiteral("keep_timeout_page"), keepTimeoutPage},
-                           {QStringLiteral("handoff"), handoff}};
     }
 
     QString vaultError(const QJsonObject& reply)
@@ -1141,45 +768,42 @@ namespace
             close();
         }
 
-        QJsonObject login(ChildSession& session, const QString& siteId, const BrokerSite& site,
-                          const QString& entryId, bool showLogin, bool keepTimeoutPage, const QString& handoff, const QString& vaultId)
+        QJsonObject login(ChildSession& session, int tabId, const QString& mode,
+                          const QString& entryId, bool showLogin, bool keepTimeoutPage, const QString& handoff,
+                          const QString& operation)
         {
-            const QJsonObject login = childRequest(
+            const QJsonObject login = !operation.isEmpty()
+                ? session.browserOperation(operation, entryId, mode, ChildSession::BrowserPhase::Inspect) : childRequest(
                 session, QJsonObject{{QStringLiteral("op"), QStringLiteral("login")}, {QStringLiteral("id"), entryId}});
+            if (!login.value("ok").toBool()) throw BrokerFailure{login.value("error").toString()};
             const QJsonValue domainValue = login.value(QStringLiteral("domain"));
             const QString domain = domainValue.isString() ? domainValue.toString().toLower() : QString();
-            if (!site.entryIds.contains(vaultId + QLatin1Char(':') + entryId) && (domain.isEmpty() || domain != site.host)) {
-                fail("entry_not_authorized");
-            }
+            // The extension independently checks the tab against this vault-derived host.
+            const QString origin = login.value("origin").toString();
+            if (domain.isEmpty() || origin.isEmpty()) fail("entry_not_authorized");
             QJsonValue usernameValue = login.value(QStringLiteral("username"));
             QJsonValue passwordValue = login.value(QStringLiteral("password"));
-            if (!usernameValue.isString() || usernameValue.toString().isEmpty() || !passwordValue.isString()
-                || passwordValue.toString().isEmpty()) {
+            if (operation.isEmpty() && (!usernameValue.isString() || usernameValue.toString().isEmpty()
+                || !passwordValue.isString() || passwordValue.toString().isEmpty())) {
                 fail("entry_credentials_missing");
             }
             QString username = usernameValue.toString();
             QString password = passwordValue.toString();
             WipeString passwordWipe(&password);
+            QString currentPassword = login.value("current").toString();
+            WipeString currentWipe(&currentPassword);
             const bool hasOtp = login.value(QStringLiteral("has_otp")).isBool()
                 && login.value(QStringLiteral("has_otp")).toBool();
-            bool requestedOtp = false;
-            for (const BrokerStep& step : site.steps) {
-                for (const auto& field : step.fields) {
-                    if (field.first == QStringLiteral("otp")) {
-                        requestedOtp = true;
-                    }
-                }
-            }
-            if (requestedOtp && !hasOtp) {
-                fail("otp_configuration_mismatch");
-            }
-
+            bool sentUsername = false, sentPassword = false, sentOtp = false;
             const QString job = QString::fromLatin1(randomHex(16));
             QString privateError;
             int stepIndex = 0;
             try {
                 connect();
-                if (!sendLine(beginMessage(job, siteId, site, showLogin, keepTimeoutPage, handoff))) {
+                if (!sendLine(QJsonObject{{"op", "begin"}, {"id", job}, {"mode", mode},
+                                          {"tab_id", tabId}, {"origin", origin}, {"has_otp", hasOtp},
+                                          {"show_login", showLogin}, {"keep_timeout_page", keepTimeoutPage},
+                                          {"handoff", handoff}})) {
                     chromeFail("chrome_bridge_unavailable");
                 }
                 for (;;) {
@@ -1203,12 +827,12 @@ namespace
                         }
                         const QJsonValue inspection = reply.value(QStringLiteral("inspection_open"));
                         QString siteReason;
-                        if (stepIndex == site.steps.size()
+                        if (sentPassword
                             && (code.startsWith(QStringLiteral("login_result_"))
                                 || code.startsWith(QStringLiteral("login_handoff_")))) {
                             siteReason = loginSiteReason(reply.value(QStringLiteral("site_reason")));
                         }
-                        if (keepTimeoutPage && stepIndex == site.steps.size()
+                        if (keepTimeoutPage && sentPassword
                             && (code.startsWith(QStringLiteral("login_result_"))
                                 || code.startsWith(QStringLiteral("login_handoff_")))
                             && inspection.isBool() && inspection.toBool()) {
@@ -1223,96 +847,55 @@ namespace
                         throw BrokerFailure{code, siteReason};
                     }
                     if (op == QStringLiteral("complete")) {
-                        const QJsonValue tabValue = reply.value(QStringLiteral("tab_id"));
-                        const QJsonValue statusValue = reply.value(QStringLiteral("status"));
-                        const QString status = statusValue.isString() ? statusValue.toString() : QString();
-                        const QStringList statuses =
-                            handoff == QStringLiteral("codex")
-                            ? QStringList{QStringLiteral("signed_in"), QStringLiteral("agent_ready")}
-                            : QStringList{QStringLiteral("signed_in"), QStringLiteral("user_action_required")};
-                        int tabId = 0;
-                        bool tabNumberValid = false;
-                        {
-                            const double tabNumber = tabValue.toDouble();
-                            if (tabValue.isDouble() && std::floor(tabNumber) == tabNumber && tabNumber >= 0
-                                && tabNumber <= 2147483647) {
-                                tabNumberValid = true;
-                                tabId = static_cast<int>(tabNumber);
-                            }
-                        }
-                        if (status == QStringLiteral("verification_required")) {
-                            // Public pre-credential handoff.  This records the
-                            // product's own policy; it never overrides browser
-                            // tool confirmation owned by the extension.
-                            const QJsonValue reasonValue = reply.value(QStringLiteral("reason"));
-                            const QJsonValue enteredValue = reply.value(QStringLiteral("credentials_entered"));
-                            if (stepIndex != 0 || !tabNumberValid || !reasonValue.isString()
-                                || reasonValue.toString() != QStringLiteral("captcha") || !enteredValue.isBool()
-                                || enteredValue.toBool()) {
-                                chromeFail("chrome_bridge_unavailable");
-                            }
-                            return QJsonObject{
-                                {QStringLiteral("ok"), true},
-                                {QStringLiteral("status"), QStringLiteral("verification_required")},
-                                {QStringLiteral("site"), siteId},
-                                {QStringLiteral("url"), site.steps.first().url},
-                                {QStringLiteral("tab_id"), tabId},
-                                {QStringLiteral("credentials_entered"), false},
-                                {QStringLiteral("verification"),
-                                 QJsonObject{{QStringLiteral("type"), QStringLiteral("captcha")},
-                                             {QStringLiteral("captcha_click_allowed"), true},
-                                             {QStringLiteral("authorization_basis"), QStringLiteral("plugin_use")},
-                                             {QStringLiteral("max_attempts"), 3},
-                                             {QStringLiteral("on_exhaustion"), QStringLiteral("user_takeover")}}}};
-                        }
-                        const bool tabValid =
-                            handoff == QStringLiteral("codex") ? tabNumberValid
-                                                                : !reply.contains(QStringLiteral("tab_id"));
-                        if (stepIndex != site.steps.size() || !statuses.contains(status) || !tabValid) {
+                        const auto status = reply.value("status").toString();
+                        if (reply.value("tab_id").toDouble(-1) != tabId || !privateError.isEmpty())
                             chromeFail("chrome_bridge_unavailable");
+                        if (status == "verification_required" && !stepIndex && reply.value("credentials_entered") == QJsonValue(false)) {
+                            return {{"ok", true}, {"status", status}, {"tab_id", tabId}, {"credentials_entered", false},
+                                    {"verification", QJsonObject{{"captcha_click_allowed", true}, {"max_attempts", 3}}}};
                         }
-                        QJsonObject result{{QStringLiteral("ok"), true}, {QStringLiteral("status"), status}};
-                        if (handoff == QStringLiteral("codex")) {
-                            result.insert(QStringLiteral("tab_id"), tabId);
-                        }
-                        if (status == QStringLiteral("signed_in")) {
-                            result.insert(QStringLiteral("url"), site.successUrl);
-                        }
-                        return result;
+                        if (!sentPassword || status != (handoff == "codex" ? "agent_ready" : "submitted"))
+                            chromeFail("chrome_bridge_unavailable");
+                        return {{"ok", true}, {"status", status}, {"tab_id", tabId}};
                     }
-                    if (op != QStringLiteral("need_fields")) {
+                    if (op != "need_fields" || reply.value("step").toDouble(-1) != stepIndex
+                        || stepIndex >= 3 || !privateError.isEmpty() || reply.value("tab_id").toDouble(-1) != tabId)
                         chromeFail("chrome_bridge_unavailable");
-                    }
-                    const QJsonValue stepValue = reply.value(QStringLiteral("step"));
-                    const double stepNumber = stepValue.toDouble();
-                    if (!stepValue.isDouble() || std::floor(stepNumber) != stepNumber || stepNumber < 0
-                        || stepNumber > 2147483647 || static_cast<int>(stepNumber) != stepIndex
-                        || stepIndex >= site.steps.size() || !privateError.isEmpty()) {
+                    const auto kind = reply.value("kind").toString();
+                    const bool changing = kind == "change" || kind == "change_otp";
+                    if ((changing && mode != "change") || (mode == "change" && !changing && !(sentPassword && kind == "otp")))
                         chromeFail("chrome_bridge_unavailable");
-                    }
+                    const bool credentials = kind == "credentials" || kind == "credentials_otp";
+                    const bool wantsUser = credentials || kind == "username";
+                    const bool wantsPassword = changing || credentials || kind == "password" || kind == "password_otp";
+                    const bool wantsOtp = kind == "change_otp" || kind == "otp" || kind == "credentials_otp" || kind == "password_otp";
+                    if ((!wantsUser && !wantsPassword && !wantsOtp)
+                        || (wantsUser && (sentUsername || sentPassword))
+                        || (wantsPassword && sentPassword)
+                        || (wantsOtp && (!hasOtp || (!sentPassword && !wantsPassword) || sentOtp)))
+                        chromeFail("chrome_bridge_unavailable");
 
                     QJsonObject response{{QStringLiteral("op"), QStringLiteral("fields")},
                                          {QStringLiteral("id"), job},
                                          {QStringLiteral("step"), stepIndex}};
                     try {
                         QJsonObject values;
-                        for (const auto& field : site.steps.at(stepIndex).fields) {
-                            if (field.first == QStringLiteral("otp")) {
-                                continue;
-                            }
-                            if (field.first == QStringLiteral("username")) {
-                                values.insert(QStringLiteral("username"), username);
-                            } else if (field.first == QStringLiteral("password")) {
-                                values.insert(QStringLiteral("password"), password);
-                            }
+                        if (!operation.isEmpty() && stepIndex == 0) {
+                            const auto release = session.browserOperation(operation, entryId, mode,
+                                                                           ChildSession::BrowserPhase::Submit);
+                            if (!release.value("ok").toBool() || release.value("origin") != origin)
+                                fail("operation_conflict");
+                            username = release.value("username").toString();
+                            password = release.value("password").toString();
+                            currentPassword = release.value("current").toString();
+                            if (password.isEmpty() || (mode == "change" && currentPassword.isEmpty()))
+                                fail("entry_credentials_missing");
                         }
-                        bool needsOtp = false;
-                        for (const auto& field : site.steps.at(stepIndex).fields) {
-                            if (field.first == QStringLiteral("otp")) {
-                                needsOtp = true;
-                            }
-                        }
-                        if (needsOtp) {
+                        if (wantsUser) { values.insert("username", username); sentUsername = true; }
+                        if (changing) values.insert("current", currentPassword);
+                        if (wantsPassword) { values.insert("password", password); sentPassword = true; }
+                        if (wantsOtp) {
+                            sentOtp = true;
                             QString otp = freshOtp(session, entryId);
                             WipeString otpWipe(&otp);
                             values.insert(QStringLiteral("otp"), otp);
@@ -1467,7 +1050,8 @@ namespace
                 QStringLiteral("login_window_focus_failed"),
                 QStringLiteral("login_inspection_pending"),
                 QStringLiteral("private_bridge_disconnected"),
-                QStringLiteral("site_config_mismatch"),
+                QStringLiteral("entry_not_authorized"),
+                QStringLiteral("ambiguous_login_form"),
                 QStringLiteral("chrome_login_navigation_failed"),
                 QStringLiteral("chrome_login_failed"),
                 QStringLiteral("login_privacy_cleanup_failed"),
@@ -1574,7 +1158,7 @@ namespace
                     if (!readyOp.isString() || readyOp.toString() != QStringLiteral("ready")
                         || !protocolValue.isDouble()
                         || std::floor(protocolValue.toDouble()) != protocolValue.toDouble()
-                        || protocolValue.toDouble() != 7 || !readyInstance.isString()
+                        || protocolValue.toDouble() != 9 || !readyInstance.isString()
                         || readyInstance.toString().isEmpty() || !readyVersion.isString()
                         || readyVersion.toString().isEmpty()) {
                         chromeFail("chrome_bridge_unavailable");
@@ -1674,36 +1258,38 @@ namespace
         return true;
     }
 
-    // login and register share the same request keys; the child stays read-only.
+
     bool credentialKeysAllowed(const QJsonObject& object)
     {
-        static const QSet<QString> allowed{
-            QStringLiteral("op"), QStringLiteral("site"), QStringLiteral("entry_id"), QStringLiteral("vault_id"),
-            QStringLiteral("show_login"), QStringLiteral("keep_timeout_page"), QStringLiteral("handoff"),
-        };
-        if (!object.contains(QStringLiteral("op")) || !object.contains(QStringLiteral("site"))
-            || !object.contains(QStringLiteral("entry_id")) || !object.contains(QStringLiteral("vault_id"))) {
-            return false;
+        if (object.contains("operation")) {
+            static const QRegularExpression id("\\A[a-f0-9]{32}\\z");
+            return (object.value("op") == "change" || object.value("op") == "register")
+                && id.match(object.value("operation").toString()).hasMatch()
+                && keysExactly(object, {"op", "tab_id", "entry_id", "vault_id", "operation", "show_login", "keep_timeout_page", "handoff"});
         }
-        for (auto iterator = object.begin(); iterator != object.end(); ++iterator) {
-            if (!allowed.contains(iterator.key())) {
-                return false;
-            }
-        }
-        return true;
+        return object.value("op") != "change" && keysExactly(object, {"op", "tab_id", "entry_id", "vault_id", "show_login", "keep_timeout_page", "handoff"});
     }
 
     struct Context
     {
         VaultCollection& vaults;
-        QHash<QString, BrokerSite>& sites;
         ChromeBridge& chrome;
     };
 
     QJsonObject handleRequest(Context& context, const QJsonObject& message, bool* closeAfter)
     {
         *closeAfter = false;
+        context.vaults.beginRequest();
         const QJsonValue opValue = message.value(QStringLiteral("op"));
+        const auto requireVaultAccess = [&context]() {
+#ifdef KDA_MAC_VAULT_EVENTS
+            const auto reason = macKeychainUnavailable();
+            if (!reason.isEmpty()) {
+                context.vaults.releaseAll();
+                throw BrokerFailure{reason};
+            }
+#endif
+        };
         if (opValue.isString()) {
             const QString op = opValue.toString();
             if ((op == QStringLiteral("status") || op == QStringLiteral("finish"))
@@ -1712,7 +1298,16 @@ namespace
                     *closeAfter = true;
                     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("status"), QStringLiteral("closed")}};
                 }
+                requireVaultAccess();
                 return context.vaults.status();
+            }
+            if (op == "manage" && keysExactly(message, {"op", "vault_id", "args"})) {
+                const auto args = message.value("args").toObject();
+                if (args.value("action") != "close" || args.size() != 1) {
+                    if (!ChildSession::validManagement(args)) fail("invalid_request");
+                    requireVaultAccess();
+                }
+                return context.vaults.manage(message.value("vault_id").toString(), args);
             }
             if (op == QStringLiteral("entries")) {
                 const QSet<QString> allowed{"op", "query", "offset", "vault_id", "snapshot"};
@@ -1725,6 +1320,7 @@ namespace
                     || offset.toDouble() < 0 || offset.toDouble() > 1000000
                     || (!selected.isUndefined() && (!selected.isString() || selected.toString().isEmpty()))
                     || (!snapshot.isUndefined() && !snapshot.isString())) fail("invalid_query");
+                requireVaultAccess();
                 return context.vaults.entries(query.toString(), int(offset.toDouble()), selected.toString(), snapshot.toString());
             }
             if (op == QStringLiteral("reload-extension") && keysExactly(message, {"op", "expect_version"})) {
@@ -1738,22 +1334,11 @@ namespace
             }
         }
 
-        const QJsonValue siteValue = message.value(QStringLiteral("site"));
-        if (!siteValue.isString() || !context.sites.contains(siteValue.toString())) {
-            fail("unknown_site");
-        }
-        const QString siteId = siteValue.toString();
-        const BrokerSite site = context.sites.value(siteId);
-
         if (opValue.isString()) {
             const QString op = opValue.toString();
-            if ((op == QStringLiteral("login") || op == QStringLiteral("register"))
-                && credentialKeysAllowed(message)) {
-                if (site.mode != op) {
-                    // Config mode must match the requested operation before any
-                    // credential read happens.
-                    fail("site_operation_mismatch");
-                }
+            if ((op == "login" || op == "register" || op == "change") && credentialKeysAllowed(message)) {
+                const double tab = message.value("tab_id").toDouble(-1);
+                if (tab < 1 || tab > 2147483647 || tab != std::floor(tab)) fail("invalid_tab_id");
                 const QJsonValue entryValue = message.value(QStringLiteral("entry_id"));
                 static const QRegularExpression entryPattern(QStringLiteral("\\A[a-f0-9]{32}\\z"));
                 if (!entryValue.isString() || !entryPattern.match(entryValue.toString()).hasMatch()) {
@@ -1784,9 +1369,21 @@ namespace
                 const auto vaultId = message.value(QStringLiteral("vault_id"));
                 static const QRegularExpression vaultPattern(QStringLiteral("\\A[a-f0-9]{32}\\z"));
                 if (!vaultId.isString() || !vaultPattern.match(vaultId.toString()).hasMatch()) fail("invalid_vault_id");
+                requireVaultAccess();
                 auto* session = context.vaults.session(vaultId.toString());
                 if (!session) fail("vault_unavailable");
-                auto reply = context.chrome.login(*session, siteId, site, entryId, showLogin, keepTimeoutPage, handoff, vaultId.toString());
+                const auto operation = message.value("operation").toString();
+                if (!operation.isEmpty() && keepTimeoutPage) fail("invalid_request");
+                auto reply = context.chrome.login(*session, int(tab), op, entryId, showLogin, keepTimeoutPage, handoff, operation);
+                if (!operation.isEmpty() && reply.value("status") == "verification_required") {
+                    reply.insert("operation", operation);
+                    reply.insert("state", "prepared");
+                } else if (!operation.isEmpty()) {
+                    const auto pending = session->browserOperation(operation, entryId, op, ChildSession::BrowserPhase::Finish);
+                    if (!pending.value("ok").toBool()) throw BrokerFailure{pending.value("error").toString()};
+                    reply.insert("operation", operation);
+                    reply.insert("state", "pending");
+                }
                 reply.insert(QStringLiteral("vault_id"), vaultId);
                 reply.insert(QStringLiteral("entry_id"), entryId);
                 return reply;
@@ -1827,7 +1424,7 @@ namespace
                 const QJsonValue opValue = message.value(QStringLiteral("op"));
                 if (opValue.isString()) {
                     static const QSet<QString> known{
-                        QStringLiteral("entries"), QStringLiteral("login"), QStringLiteral("register"),
+                        QStringLiteral("entries"), QStringLiteral("login"), QStringLiteral("register"), "manage", "change",
                         QStringLiteral("write-url"), QStringLiteral("create-entry"), QStringLiteral("status"),
                         QStringLiteral("finish"), QStringLiteral("reload-extension"),
                     };
@@ -1873,8 +1470,15 @@ namespace
 
     int serve(Context& context, UnixListener& control, EventLog& log)
     {
+#ifdef KDA_MAC_VAULT_EVENTS
+        MacVaultEvents events;
+#endif
         while (!g_stop) {
             const int client = control.acceptWithTimeout(250);
+#ifdef KDA_MAC_VAULT_EVENTS
+            if (events.takeRelease()) context.vaults.releaseAll();
+#endif
+            context.vaults.expireIdle();
             if (client < 0) {
                 continue;
             }
@@ -2171,7 +1775,6 @@ namespace
 } // namespace
 
 int runMacBroker(VaultCollection& vaults,
-                 const QByteArray& configBytes,
                  const QByteArray& pairKey,
                  const QString& expectedExtensionId,
                  const QString& logPath)
@@ -2181,7 +1784,6 @@ int runMacBroker(VaultCollection& vaults,
         if (pairKey.size() != 32 || !validExtensionId(expectedExtensionId)) {
             fail("chrome_pairing_required");
         }
-        const QHash<QString, BrokerSite> sites = loadSites(configBytes);
         const QString directory = runtimeDirectory();
 
         ActiveLock lock;
@@ -2200,9 +1802,8 @@ int runMacBroker(VaultCollection& vaults,
             || !controlListener.open(directory + QStringLiteral("/request.sock"))) {
             fail("runtime_unavailable");
         }
-        QHash<QString, BrokerSite> mutableSites = sites;
         ChromeBridge chrome(chromeListener, pairKey, expectedExtensionId);
-        Context context{vaults, mutableSites, chrome};
+        Context context{vaults, chrome};
 
         std::fputs("KDBX task ready.\n", stdout);
         std::fflush(stdout);
@@ -2211,16 +1812,6 @@ int runMacBroker(VaultCollection& vaults,
         return 1;
     } catch (...) {
         return 1;
-    }
-}
-
-bool validMacConfiguration(const QByteArray& configBytes)
-{
-    try {
-        (void)loadSites(configBytes);
-        return true;
-    } catch (...) {
-        return false;
     }
 }
 

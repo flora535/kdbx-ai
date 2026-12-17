@@ -1,5 +1,5 @@
 [Unit]
-Description=kdbx-ai read-only KDBX broker (DynamicUser)
+Description=kdbx-ai KDBX broker (DynamicUser)
 Documentation=file:///opt/kdbx-ai/current/README.md
 Requires=kdbx-ai.socket
 After=kdbx-ai.socket

@@ -39,6 +39,15 @@ struct Vault {
 
 #[derive(Args)]
 struct Login {
+    /// Prepared operation ID for registration or website password change
+    #[cfg(target_os = "macos")]
+    #[arg(long)]
+    operation: Option<String>,
+    /// Chrome tab that the agent has already opened
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+    tab: i32,
+    #[cfg(not(target_os = "macos"))]
     site: String,
     #[arg(long)]
     entry: Option<String>,
@@ -70,8 +79,6 @@ enum Operation {
     /// Configure a vault or resume unfinished authorization
     Setup {
         #[arg(long)]
-        config: Option<PathBuf>,
-        #[arg(long)]
         pair_key: Option<PathBuf>,
     },
     Update {
@@ -96,12 +103,26 @@ enum Operation {
         #[arg(long, default_value_t = 0)]
         offset: u32,
     },
+    /// Manage a single vault. Writes need version (from info) and a unique request_id.
+    Manage {
+        #[arg(long)]
+        vault: String,
+        #[arg(value_parser = ["info","verify","close","backup","groups","list","trash","show","history","health",
+            "operations","operation","mkdir","move-group","rename-group","rmdir","restore-group","add",
+            "edit","move","remove","restore","revert","restore-password","prepare-register","prepare-change","confirm","reject"])]
+        action: String,
+        /// Public metadata only. No passwords, keys or OTP seeds.
+        #[arg(long, default_value = "{}")]
+        json: String,
+    },
+    #[cfg(target_os = "macos")]
+    Change(Login),
     Login(Login),
     Register(Login),
     Connector {
         #[arg(long)]
         vault: Option<String>,
-        #[arg(value_parser = ["inbox", "openseo", "crawly", "bing"])]
+        #[arg(value_parser = ["inbox", "openseo", "crawly", "bing", "api-key", "token", "postgres", "ssh"])]
         connector: String,
         #[arg(value_parser = ["tools", "call", "backlinks", "status"])]
         action: String,
@@ -109,12 +130,23 @@ enum Operation {
         #[arg(long, default_value = "{}")]
         json: String,
     },
+    /// Local terminal only. Requires fresh master-password authentication.
+    Owner {
+        vault: PathBuf,
+        #[arg(value_parser = ["password","totp","remove-totp","add-url","field","purge","purge-group","empty-trash","delete-history","clear-history"])]
+        action: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        field: Option<String>,
+        /// History index from manage history, only for delete-history.
+        #[arg(long)]
+        index: Option<u32>,
+    },
     Passwd(Vault),
     Enroll(Vault),
     Start {
         registry: PathBuf,
-        #[arg(long)]
-        config: PathBuf,
         #[arg(long)]
         pair_key: PathBuf,
         #[arg(long)]
@@ -123,8 +155,6 @@ enum Operation {
         log: Option<PathBuf>,
     },
     PrepareChrome {
-        #[arg(long)]
-        config: PathBuf,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -223,13 +253,20 @@ pub fn request(socket: &Path, request: &Value, timeout: Duration) -> Result<Valu
     Ok(reply)
 }
 
-pub fn ready() -> bool {
-    request(
+pub fn service_status() -> Result<Option<Value>> {
+    // Cold vaults can take substantially longer to verify than a socket ping.
+    match request(
         &default_socket(),
         &json!({"op":"status"}),
-        Duration::from_millis(500),
-    )
-    .is_ok_and(|r| r["ok"] == true && r["status"] == "ready")
+        Duration::from_secs(30),
+    ) {
+        Ok(reply) => {
+            setup::check_keychain(&reply)?;
+            Ok(Some(reply))
+        }
+        Err(error) if error.to_string() == "service_unavailable" => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Option<Value>> {
@@ -298,7 +335,7 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
             {
                 install_flow(None, None)?;
             } else {
-                setup::run(None, None, false)?;
+                setup::run(None, false)?;
             }
             return Ok(None);
         }
@@ -306,8 +343,8 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
             install_flow(prefix, bin_dir)?;
             return Ok(None);
         }
-        Some(Operation::Setup { config, pair_key }) => {
-            setup::run(config, pair_key, true)?;
+        Some(Operation::Setup { pair_key }) => {
+            setup::run(pair_key, true)?;
             return Ok(None);
         }
         Some(Operation::Update {
@@ -329,12 +366,47 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
             }
             return Ok(None);
         }
+        Some(Operation::Owner {
+            vault,
+            action,
+            id,
+            field,
+            index,
+        }) => {
+            anyhow::ensure!(fs::symlink_metadata(&vault)?.is_file(), "unsafe_vault");
+            anyhow::ensure!(
+                (action == "empty-trash" && id.is_none())
+                    || (action != "empty-trash" && id.as_deref().is_some_and(valid_entry)),
+                "invalid_entry"
+            );
+            anyhow::ensure!((action == "field") == field.is_some(), "invalid_arguments");
+            anyhow::ensure!(
+                (action == "delete-history") == index.is_some(),
+                "invalid_arguments"
+            );
+            let error = Command::new(util::child()?)
+                .arg("--owner")
+                .arg(vault.canonicalize()?)
+                .arg(action)
+                .arg(id.unwrap_or_default())
+                .arg(
+                    field
+                        .or_else(|| index.map(|n| n.to_string()))
+                        .unwrap_or_default(),
+                )
+                .exec();
+            return Err(error.into());
+        }
         Some(Operation::Status) => request(&socket, &json!({"op":"status"}), timeout)?,
         Some(Operation::Vaults) => {
             if cfg!(target_os = "macos") {
                 let registry = vaults::Registry::load(&vaults::path()?)?;
-                let status =
-                    request(&socket, &json!({"op":"status"}), Duration::from_millis(500)).ok();
+                let status = request(&socket, &json!({"op":"status"}), timeout).ok();
+                if let Some(reply) = &status {
+                    if reply["ok"] == false {
+                        return Ok(Some(reply.clone()));
+                    }
+                }
                 let rows: Vec<_> = registry
                     .vaults
                     .iter()
@@ -382,6 +454,52 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
             }
             request(&socket, &message, timeout)?
         }
+        Some(Operation::Manage {
+            vault,
+            action,
+            json,
+        }) => {
+            anyhow::ensure!(vaults::valid_id(&vault), "invalid_vault_id");
+            let mut args: Value = serde_json::from_str(&json).context("invalid_arguments")?;
+            let fields = args.as_object_mut().context("invalid_arguments")?;
+            anyhow::ensure!(
+                fields.keys().all(|key| matches!(
+                    key.as_str(),
+                    "id" | "group"
+                        | "tag"
+                        | "expired"
+                        | "offset"
+                        | "index"
+                        | "operation"
+                        | "version"
+                        | "request_id"
+                        | "title"
+                        | "username"
+                        | "url"
+                        | "tags"
+                        | "expires"
+                        | "length"
+                        | "symbols"
+                        | "words"
+                        | "separator"
+                        | "exclude"
+                )),
+                "invalid_arguments"
+            );
+            fields.insert("action".into(), action.into());
+            let reply = request(
+                &socket,
+                &json!({"op":"manage","vault_id":vault,"args":args}),
+                timeout,
+            )?;
+            anyhow::ensure!(
+                reply["ok"] != true || reply["vault_id"] == vault,
+                "request_scope_mismatch"
+            );
+            reply
+        }
+        #[cfg(target_os = "macos")]
+        Some(Operation::Change(args)) => login(&socket, "change", args)?,
         Some(Operation::Login(args)) => login(&socket, "login", args)?,
         Some(Operation::Register(args)) => login(&socket, "register", args)?,
         Some(Operation::Connector {
@@ -403,8 +521,8 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
                 timeout,
             )?
         }
-        Some(Operation::PrepareChrome { config, output }) => {
-            chrome::prepare(&config, &output.unwrap_or_else(chrome::extension_dir))?;
+        Some(Operation::PrepareChrome { output }) => {
+            chrome::prepare(&output.unwrap_or_else(chrome::extension_dir))?;
             json!({"ok":true,"status":"extension_prepared"})
         }
         Some(Operation::RegisterChrome {
@@ -462,10 +580,6 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
             setup::enroll_with_child(
                 &args.child.unwrap_or(util::child()?),
                 &args.vault.canonicalize()?,
-                &args
-                    .config
-                    .unwrap_or_else(|| PathBuf::from("sites.local.json"))
-                    .canonicalize()?,
                 &key.canonicalize()?,
                 false,
                 false,
@@ -473,7 +587,6 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
         }
         Some(Operation::Start {
             registry,
-            config,
             pair_key,
             child,
             log,
@@ -482,7 +595,6 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
             process
                 .arg("--mac-serve")
                 .arg(registry.canonicalize()?)
-                .arg(config.canonicalize()?)
                 .arg(pair_key.canonicalize()?)
                 .arg(log.unwrap_or_default());
             return Err(process.exec().into());
@@ -505,10 +617,23 @@ fn login(socket: &Path, op: &str, args: Login) -> Result<Value> {
     }
     let selected_vault = args.vault.context("vault_required")?;
     anyhow::ensure!(vaults::valid_id(&selected_vault), "invalid_vault_id");
-    let request_value = if cfg!(target_os = "macos") {
-        json!({"op":op,"site":args.site,"entry_id":args.entry.context("entry_required")?,"vault_id":selected_vault,
-            "handoff":args.handoff,"show_login":args.show_login,"keep_timeout_page":args.keep_timeout_page})
-    } else {
+    #[cfg(target_os = "macos")]
+    let request_value = {
+        let mut message = json!({"op":op,"tab_id":args.tab,"entry_id":args.entry.context("entry_required")?,"vault_id":selected_vault,
+            "handoff":args.handoff,"show_login":args.show_login,"keep_timeout_page":args.keep_timeout_page});
+        if let Some(operation) = args.operation {
+            anyhow::ensure!(
+                op != "login" && valid_entry(&operation) && !args.keep_timeout_page,
+                "invalid_operation"
+            );
+            message["operation"] = operation.into();
+        } else {
+            anyhow::ensure!(op != "change", "operation_required");
+        }
+        message
+    };
+    #[cfg(not(target_os = "macos"))]
+    let request_value = {
         let site: Value =
             serde_json::from_slice(&fs::read(&args.site)?).context("invalid_site_config")?;
         anyhow::ensure!(
@@ -527,6 +652,12 @@ fn login(socket: &Path, op: &str, args: Login) -> Result<Value> {
             .or_else(|| request_value.get("entry"));
         anyhow::ensure!(
             reply["vault_id"] == request_value["vault_id"]
+                && request_value
+                    .get("operation")
+                    .is_none_or(|id| reply["operation"] == *id)
+                && request_value
+                    .get("tab_id")
+                    .is_none_or(|id| reply["tab_id"] == *id)
                 && entry.is_some_and(|entry| reply["entry_id"] == *entry),
             "request_scope_mismatch"
         );

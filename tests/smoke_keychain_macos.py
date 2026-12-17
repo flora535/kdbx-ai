@@ -1,8 +1,12 @@
 """Live macOS Keychain acceptance using an explicit disposable keychain."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import time
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shlex
@@ -24,7 +28,61 @@ def preferences():
     return default, search
 
 
-def exercise(child, work):
+def observe():
+    result = subprocess.run(["ps", "-axo", "pid=,lstart=,comm="], capture_output=True, text=True, timeout=10)
+    processes = {line.strip() for line in result.stdout.splitlines()
+                 if line.split() and Path(line.split()[-1]).name == "securityd"}
+    reports = set()
+    visible = False
+    for folder in (Path("/Library/Logs/DiagnosticReports"), Path.home() / "Library/Logs/DiagnosticReports"):
+        try:
+            files = list(folder.iterdir())
+        except OSError:
+            continue
+        visible |= folder.is_relative_to("/Library")
+        reports.update(f for f in files if f.name.startswith(("securityd-", "securityd_"))
+                       and f.suffix in {".ips", ".crash"})
+    return processes, reports, visible
+
+
+@contextmanager
+def stability():
+    baseline, reports, visible = observe()
+    phases = []
+    previous = baseline
+
+    def checkpoint(name):
+        nonlocal previous
+        current, after, readable = observe()
+        if (visible and readable and after - reports) or (baseline and current and current != baseline):
+            state = "restart or crash detected"
+        elif not (baseline and current and visible and readable):
+            state = "inconclusive"
+        else:
+            state = "no restart or new report observed"
+        phases.append((name, state, previous, current, len(after - reports)))
+        previous = current
+        if state.startswith("restart"):
+            raise AssertionError("securityd restart or crash observed during " + name)
+
+    try:
+        yield checkpoint
+    finally:
+        time.sleep(3)
+        try:
+            checkpoint("cleanup")
+        finally:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                print("### securityd observations on macOS", platform.mac_ver()[0], file=summary)
+                for name, state, before, after, count in phases:
+                    initial = ", ".join(sorted(before)) or "unknown"
+                    final = ", ".join(sorted(after)) or "unknown"
+                    print(f"- {name} — {state} · `{initial}` → `{final}` · new reports {count}", file=summary)
+            if any(row[1] == "inconclusive" for row in phases):
+                print("::warning::Incomplete securityd observations. Check job summary.")
+
+
+def exercise(child, work, checkpoint):
     original = preferences()
     keychain = work / "isolated.keychain-db"
     vault = work / "synthetic.kdbx"
@@ -56,9 +114,26 @@ def exercise(child, work):
             terminal.close()
 
     try:
+        time.sleep(3)
+        checkpoint("idle control")
         run("seed")
+        checkpoint("initial authorization")
         assert preferences()[0] == original[0], "fixture changed the default Keychain"
         assert len(run("check")["entries"]) == 1
+        checkpoint("single read control")
+        for _ in range(5):
+            assert len(run("check")["entries"]) == 1
+        checkpoint("repeated unlock")
+        for _ in range(3):
+            run("reauthorize")
+        checkpoint("same signer grant refresh")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(run, ["check", "reauthorize", "check", "check"]))
+            assert all(len(results[i]["entries"]) == 1 for i in (0, 2, 3))
+        checkpoint("concurrent read and grant refresh")
+        lost = subprocess.run([child, "abandon", keychain, vault], capture_output=True, timeout=20)
+        assert lost.returncode == 73 and len(run("check")["entries"]) == 1
+        checkpoint("abrupt child exit and reopen")
         candidate = work / "next-core"
         shutil.copy2(child, candidate)
         subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "invalid.example.next-core",
@@ -67,6 +142,7 @@ def exercise(child, work):
         run("reauthorize", executable=candidate)
         assert len(run("check", executable=candidate)["entries"]) == 1
         assert len(run("check")["entries"]) == 1, "new core overwrote the previous grant"
+        checkpoint("different signer")
         denied, status = rotate("wrong-password")
         assert status == 1 and denied["error"] == "vault_authentication_failed"
         assert vault.read_bytes() == before and len(run("check")["entries"]) == 1
@@ -86,6 +162,7 @@ def exercise(child, work):
             raise AssertionError("old password still unlocked the changed vault")
         assert len(run("check")["entries"]) == 1, "fresh process failed automatic unlock"
         assert run("wrong-scope", ok=False)["error"] == "keychain credential invalid"
+        checkpoint("password rotation")
         reader_source = work / "reader.c"
         reader_source.write_text('''#include <Security/Security.h>
 #include <string.h>
@@ -105,10 +182,11 @@ return e==errSecInteractionNotAllowed||e==errSecAuthFailed||e==errSecUserCancele
         account = hashlib.sha256(os.fsencode(vault.resolve()) + b"\0" + bytes.fromhex(cdhash[1].decode())).hexdigest()
         denied = subprocess.run([str(reader), str(keychain), account], capture_output=True, timeout=20)
         assert denied.returncode == 0, "another executable read the Keychain item"
-        assert len(run("lock-running")["entries"]) == 1, "running session failed after Keychain lock"
-        assert run("check", ok=False)["error"] == "keychain authorization required"
+        assert run("lock-running", ok=False)["error"] == "keychain_locked"
+        assert run("check", ok=False)["error"] == "keychain_locked"
         run("unlock")
         assert len(run("check")["entries"]) == 1
+        checkpoint("lock and unlock")
         print("Verified live Keychain: password rotation, fresh-process automatic unlock, encrypted old backup, "
               "wrong-password/mismatch safety, policy binding, locked-Keychain behavior and untrusted-reader denial.")
     finally:
@@ -123,8 +201,10 @@ def main():
     args = parser.parse_args()
     if os.geteuid() == 0:
         raise SystemExit("Run Keychain acceptance as the logged-in Mac user.")
-    with tempfile.TemporaryDirectory(prefix="kdbx-keychain-smoke-") as temporary:
-        exercise(args.child.resolve(strict=True), Path(temporary))
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise SystemExit("Requires a disposable GitHub-hosted macOS runner.")
+    with stability() as checkpoint, tempfile.TemporaryDirectory(prefix="kdbx-keychain-smoke-") as temporary:
+        exercise(args.child.resolve(strict=True), Path(temporary), checkpoint)
 
 
 if __name__ == "__main__":

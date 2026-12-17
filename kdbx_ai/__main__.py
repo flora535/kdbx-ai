@@ -106,7 +106,7 @@ def main():
             from .mac_agent import enroll
             reply = enroll(arguments.vault, arguments.config, arguments.child, arguments.pair_key)
         elif arguments.op == "prepare-chrome":
-            prepare(arguments.config, arguments.output)
+            prepare(arguments.output)
             reply = {"ok": True, "status": "extension_prepared"}
         elif arguments.op == "reload-extension":
             try:

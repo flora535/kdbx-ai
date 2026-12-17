@@ -4,8 +4,7 @@
  * The child exposes a deliberately small, fixed operation set over a private
  * newline-framed JSON pipe.  It reuses KeePassXC's Database, KDBX readers and
  * writers, Entry reference resolution, TOTP parser/generator and password
- * generator.  No general field access, export or caller-controlled password
- * policy is provided.
+ * generator.  Private values never cross the management endpoint.
  *
  * This file is part of the kdbx-ai patch to KeePassXC 2.7.12.
  */
@@ -32,7 +31,14 @@ public:
     // Returns the response object.  Sets *shouldExit for the close operation.
     QJsonObject handle(const QJsonObject& request, bool* shouldExit);
 
+    static bool validManagement(const QJsonObject& args);
+    enum class BrowserPhase { Inspect, Submit, Finish };
+    QJsonObject browserOperation(const QString& operationId, const QString& entryId, const QString& mode, BrowserPhase phase);
+    QJsonObject ownerAction(const QString& action, const QString& id, const QString& value, const QString& field);
+    bool available() const { return !m_database.isNull(); }
 private:
+    static bool hasUnsettledOperation(const Entry* entry);
+    QJsonObject manage(const QJsonObject& args);
     QJsonObject unlock(const QJsonObject& request);
     QJsonObject entries(const QJsonObject& request);
     QJsonObject login(const QJsonObject& request);
@@ -45,6 +51,7 @@ private:
     Entry* findUniqueEntry(const QUuid& uuid, QString* error) const;
     bool entryUuidExists(const QUuid& uuid) const;
 
+    bool backupEncrypted(QString* error);
     bool saveWithGuards(QString* error);
     bool fileDigest(QByteArray* digest) const;
     void rollbackCreatedEntry(Entry* entry);

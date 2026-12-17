@@ -7,7 +7,7 @@
 When your agent hits a sign-in page, you usually have to take over or give it your credentials. With `kda`, you can tell it which account to use and keep the password out of chat.
 
 - **Pick an account.** Your agent searches the local `.kdbx` vaults you authorize. It can pick the GitHub entry in your Work vault by its title, group, and domain without reading the stored username or password.
-- **Sign in.** Your agent passes the vault and entry IDs to `kda login`. KDBX AI fills and submits the form on a site you've configured, then reports the result without printing the credentials.
+- **Sign in.** On macOS, your agent opens the sign-in page and passes the Chrome tab, vault and entry IDs to `kda login`. KDBX AI fills and submits the form without printing the credentials.
 - **Continue in the same tab.** On macOS, `--handoff codex` temporarily disables the Codex Chrome extension during sign-in. KDBX AI checks the page before handing the tab back to Codex.
 
 **The KDBX AI Chrome extension is still in development.** On macOS, you need it for browser sign-in. You can search your vaults without it.
@@ -54,60 +54,47 @@ kda vaults                       # List vault IDs and access status
 kda entries                      # Search all authorized vaults
 kda entries --query github       # Find matching accounts
 kda entries --vault VAULT_ID     # Search one vault
-kda status                       # Check the background service
+kda status                       # Check the service and verify vault access
 kda --help                       # Show available commands
 ```
 
 `kda entries` returns JSON. If two accounts look alike, give them distinct titles in KeePass. Keep secrets out of titles and group names because your agent can read them.
 
+### Manage one vault
+
+Use `kda manage info --vault VAULT_ID` to get the root group ID and current file version. Use `groups`, `list`, `trash`, `history`, `health` or `operations` to inspect the vault. Pass `id` for entry-specific actions. To continue a page, send its `next_offset` as `offset` with the same `version`.
+
+```sh
+kda manage show --vault VAULT_ID --json '{"id":"ENTRY_ID"}'
+kda manage add --vault VAULT_ID --json '{"version":"VERSION","request_id":"REQUEST_ID","group":"GROUP_ID","title":"Example","username":"demo","url":"https://example.invalid","words":8}'
+kda manage close --vault VAULT_ID
+```
+
+Use a fresh 32-character lowercase hexadecimal `request_id` for each write. Retry a lost response with the same request and version. After a conflict, read the current state before deciding whether to write again. Native writes keep an encrypted backup beside the vault. These backups accumulate and can contain earlier credentials. Store them securely and review retention separately.
+
+Keep secrets out of command arguments. Use `kda owner PATH password --id ENTRY_ID` or `kda owner PATH totp --id ENTRY_ID` to enter a password or TOTP URI privately at a terminal. Permanent deletion and history clearing require fresh master-password authentication. `restore-password` swaps the previous and current passwords locally when a protected previous value exists. It leaves the website unchanged.
+
 ### Sign in on macOS
 
-Configure the site's login form first. The example below uses a site named `example`. Use `vault_id` and `id` from the **same search result** for `--vault` and `--entry`.
-
-If the Codex Chrome extension is enabled, use the handoff option.
+Open the sign-in page in Chrome. Use its numeric Chrome tab ID and the `vault_id` and `id` from the same `kda entries` result. The entry URL must match the page's scheme, host and port. The extension requests HTTPS access and supports HTTP on localhost and 127.0.0.1 for development.
 
 ```sh
-kda login example --vault VAULT_ID --entry ENTRY_ID --handoff codex
+kda login --tab TAB_ID --vault VAULT_ID --entry ENTRY_ID --handoff codex
 ```
 
-If the Codex extension is absent or disabled, omit `--handoff codex`.
+Use `register` for a sign-up form. Fill any required public profile fields first. If automatic detection misses a field, right-click the field and select its role from the extension menu.
+
+With Codex enabled, wait for `agent_ready` before resuming browser control. If Codex is absent or disabled, omit `--handoff codex`. A `submitted` response means the form was submitted. Check the website for the actual sign-in result. If you receive `verification_required`, complete the CAPTCHA on the same tab and run the command again.
+
+For generated credentials, use `manage prepare-register` with the same fields as `add`, or `manage prepare-change` with the entry ID, version and request ID. The vault saves the candidate before filling. Use the returned entry ID and operation ID with the matching command.
 
 ```sh
-kda login example --vault VAULT_ID --entry ENTRY_ID
+kda register --tab TAB_ID --vault VAULT_ID --entry ENTRY_ID --operation OPERATION_ID --handoff codex
+kda change --tab TAB_ID --vault VAULT_ID --entry ENTRY_ID --operation OPERATION_ID --handoff codex
+kda manage operation --vault VAULT_ID --json '{"operation":"OPERATION_ID"}'
 ```
 
-CAPTCHAs and additional account verification may still require your attention.
-
-<details>
-<summary><strong>Configure a website · macOS</strong></summary>
-
-Save a site configuration as `sites.local.json`. Replace these example URLs and CSS selectors with the site's actual login form. Keep the account's username and password in your vault, with its URL set to the same website.
-
-```json
-{
-  "example": {
-    "steps": [{
-      "url": "https://example.com/login",
-      "post_url": "https://example.com/session",
-      "fields": {
-        "username": "#username",
-        "password": "#password"
-      },
-      "submit": "button[type=submit]"
-    }],
-    "success_url": "https://example.com/account",
-    "success_selector": "#account"
-  }
-}
-```
-
-Run setup with the new configuration, authorize the vault again, then reload the extension in Chrome.
-
-```sh
-kda setup --config "$PWD/sites.local.json"
-```
-
-</details>
+If the site confirms success, use `manage confirm` with `operation`, the latest `version` and a new `request_id`. Use `manage reject` for a definite failure or to cancel before filling. If the outcome is unknown, leave the operation open. Check the account before resolving a `submitting` or `pending` operation. Never resubmit automatically.
 
 ## Update
 

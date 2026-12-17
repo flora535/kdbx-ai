@@ -1,10 +1,58 @@
 name: Keychain continuity
 on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/images/**.png', 'LICENSE']
   workflow_dispatch:
   workflow_call:
 permissions:
   contents: read
 jobs:
+  stability:
+    if: github.repository == 'flora535/kdbx-ai' && github.ref == 'refs/heads/main' && github.workflow == 'Keychain continuity'
+    runs-on: macos-15
+    timeout-minutes: 100
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: '0.13.1'
+      - name: Compile the synthetic fixtures
+        run: |
+          uv sync --frozen --group test
+          if [[ $(jq -r .version keepassxc/upstream.json) == 2.7.* ]]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install qt@5
+          fi
+          bash keepassxc/build.sh --test
+      - name: Test signed-core isolation and password rotation
+        run: |
+          security create-keychain -p synthetic-keychain "$RUNNER_TEMP/test.keychain-db"
+          security set-keychain-settings -lut 21600 "$RUNNER_TEMP/test.keychain-db"
+          security unlock-keychain -p synthetic-keychain "$RUNNER_TEMP/test.keychain-db"
+          security default-keychain -d user -s "$RUNNER_TEMP/test.keychain-db"
+          security list-keychains -d user -s "$RUNNER_TEMP/test.keychain-db"
+          uv run python tests/smoke_keychain_macos.py --child build/keepassxc-test/kdbx-ai-keychain-test
+      - name: Compile and test the Rust frontend
+        run: |
+          uv sync --frozen --group test
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          cargo build --locked --release
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Build fresh native binaries with the locked sources
+        run: |
+          bash keepassxc/build.sh
+      - name: Exercise the broker and Chrome handoff
+        run: |
+          uv run python -m unittest discover -s tests -p 'test_*.py'
+          node --test tests/chrome-guard.test.mjs tests/chrome-login.test.mjs
+          uv run --with playwright==1.65.3 python tests/smoke_form.py
+          uv run --with playwright==1.65.3 python tests/smoke_mac_native.py --child build/keepassxc-test/kdbx-ai-mac-broker-test
+
   upgrade:
     if: github.repository == 'flora535/kdbx-ai' && github.ref == 'refs/heads/main'
     runs-on: macos-15

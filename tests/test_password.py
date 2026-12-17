@@ -18,6 +18,7 @@ from pykeepass.exceptions import CredentialsError
 
 from kdbx_ai import password
 from kdbx_ai.protocol import Failure
+from kdbx_fixture import add_fields, check_fields, check_sibling
 
 
 CHILD = Path("build/keepassxc-test/kdbx-ai-password-test").resolve()
@@ -92,9 +93,10 @@ class PasswordTerminalTests(unittest.TestCase):
         self.old, self.new = "old-synthetic-鍵", "new-synthetic-密碼"
         database = create_database(self.vault, password=self.old)
         entry = database.add_entry(database.root_group, "fixture", "user", "entry-secret", url="https://example.com")
+        self.entry_id = entry.uuid
+        self.sibling = add_fields(database, entry)
         entry.save_history()
-        binary_id = database.add_binary(b"attachment")
-        entry.add_attachment(binary_id, "fixture.txt")
+        entry.title = "Revised"
         database.save()
         self.vault.chmod(0o600)
         self.before = self.vault.read_bytes()
@@ -159,15 +161,21 @@ class PasswordTerminalTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(reply["password_changed"])
         self.assertFalse(reply["credential_updated"])
-        database = PyKeePass(self.vault, password=self.new)
-        self.assertEqual(database.entries[0].password, "entry-secret")
-        self.assertEqual(len(database.entries[0].history), 1)
-        self.assertEqual(database.binaries, [b"attachment"])
         with self.assertRaises(CredentialsError):
             PyKeePass(self.vault, password=self.old)
         backup = Path(reply["backup"])
         self.assertEqual(backup.read_bytes(), self.before)
-        PyKeePass(backup, password=self.old)
+        for path, key in ((self.vault, self.new), (backup, self.old)):
+            with self.subTest(path=path.name):
+                database = PyKeePass(path, password=key)
+                entry = database.find_entries(uuid=self.entry_id, first=True)
+                previous, = entry.history
+                self.assertEqual((entry.title, previous.title), ("Revised", "fixture"))
+                for version in (entry, previous):
+                    self.assertTrue(version.password == "entry-secret")
+                    check_fields(self, database, version)
+                check_sibling(self, database, self.sibling)
+                self.assertCountEqual(database.binaries, [b"shared data", b"other data"])
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.vault.stat().st_mode & 0o777, 0o600)
         self.assert_private_output(terminal)

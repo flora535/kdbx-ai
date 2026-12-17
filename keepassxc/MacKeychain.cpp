@@ -26,7 +26,6 @@
 #include <unistd.h>
 
 namespace {
-constexpr char SERVICE[] = "com.kdbx-ai.unattended";
 
 int fail(const char* code) {
     std::printf("{\"ok\":false,\"error\":\"%s\"}\n", code);
@@ -137,111 +136,6 @@ QByteArray macGrantAccount(const QString& vault) {
     return QCryptographicHash::hash(vault.toUtf8() + '\0' + identity, QCryptographicHash::Sha256).toHex();
 }
 
-bool loadMacPassword(const QByteArray& account, const QByteArray& policy, QString* password, QString* error, SecKeychainRef keychain) {
-    if (account.isEmpty()) {
-        *error = QStringLiteral("keychain authorization required");
-        return false;
-    }
-    // Background tasks fail closed rather than opening a Keychain prompt.
-    SecKeychainSetUserInteractionAllowed(false);
-    UInt32 length = 0;
-    void* data = nullptr;
-    const OSStatus status = SecKeychainFindGenericPassword(keychain, sizeof(SERVICE) - 1, SERVICE,
-        UInt32(account.size()), account.constData(), &length, &data, nullptr);
-    if (status != errSecSuccess) {
-        *error = QStringLiteral("keychain authorization required");
-        return false;
-    }
-    bool ok = length > 65 && length <= 16384 + 65
-        && std::memcmp(data, policy.constData(), 64) == 0 && static_cast<const char*>(data)[64] == '\n';
-    if (ok) {
-        const auto raw = static_cast<const char*>(data) + 65;
-        *password = QString::fromUtf8(raw, int(length) - 65);
-        ok = !password->contains(QChar(0)) && password->toUtf8() == QByteArray(raw, int(length) - 65);
-    }
-    Botan::secure_scrub_memory(data, length);
-    SecKeychainItemFreeContent(nullptr, data);
-    if (!ok) {
-        wipe(*password);
-        *error = QStringLiteral("keychain credential invalid");
-    }
-    return ok;
-}
-
-bool storeMacPassword(const QByteArray& account, const QByteArray& policy, const QString& password,
-                      SecKeychainRef keychain, bool refreshAccess) {
-    if (account.isEmpty()) return false;
-    const QByteArray executable = QFile::encodeName(QCoreApplication::applicationFilePath());
-    SecTrustedApplicationRef trusted = nullptr;
-    SecAccessRef access = nullptr;
-    SecKeychainItemRef item = nullptr;
-    CFArrayRef applications = nullptr;
-    QByteArray bytes = policy + '\n' + password.toUtf8();
-    OSStatus status = SecTrustedApplicationCreateFromPath(executable.constData(), &trusted);
-    if (status == errSecSuccess) {
-        const void* values[] = {trusted};
-        applications = CFArrayCreate(nullptr, values, 1, &kCFTypeArrayCallBacks);
-        status = SecAccessCreate(CFSTR("KDBX AI master password"), applications, &access);
-    }
-    if (status == errSecSuccess) {
-        status = SecKeychainFindGenericPassword(keychain, sizeof(SERVICE) - 1, SERVICE,
-            UInt32(account.size()), account.constData(), nullptr, nullptr, &item);
-        if (status == errSecItemNotFound) {
-            SecKeychainAttribute attributes[] = {
-                {kSecServiceItemAttr, sizeof(SERVICE) - 1, const_cast<char*>(SERVICE)},
-                {kSecAccountItemAttr, UInt32(account.size()), const_cast<char*>(account.constData())}
-            };
-            SecKeychainAttributeList list{2, attributes};
-            status = SecKeychainItemCreateFromContent(kSecGenericPasswordItemClass, &list,
-                UInt32(bytes.size()), bytes.constData(), keychain, access, &item);
-        } else if (status == errSecSuccess) {
-            status = SecKeychainItemModifyAttributesAndData(item, nullptr, UInt32(bytes.size()), bytes.constData());
-            if (status == errSecSuccess && refreshAccess) status = SecKeychainItemSetAccess(item, access);
-        }
-    }
-    Botan::secure_scrub_memory(bytes.data(), size_t(bytes.size()));
-    if (item) CFRelease(item);
-    if (access) CFRelease(access);
-    if (applications) CFRelease(applications);
-    if (trusted) CFRelease(trusted);
-    return status == errSecSuccess;
-}
-
-QJsonObject changeMacPassword(const QString& vault, SecKeychainRef keychain) {
-    const auto failure = [](const char* code) {
-        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QString::fromLatin1(code)}};
-    };
-    const QByteArray account = macGrantAccount(vault);
-    if (account.isEmpty()) return failure("keychain_authorization_required");
-    UInt32 length = 0;
-    void* data = nullptr;
-    const OSStatus found = SecKeychainFindGenericPassword(keychain, sizeof(SERVICE) - 1, SERVICE,
-        UInt32(account.size()), account.constData(), &length, &data, nullptr);
-    QByteArray policy;
-    if (found == errSecSuccess) {
-        const QByteArray prefix(static_cast<const char*>(data), int(qMin(length, UInt32(65))));
-        bool valid = length > 65 && length <= 16384 + 65 && prefix.size() == 65 && prefix[64] == '\n';
-        for (int i = 0; valid && i < 64; ++i)
-            valid = (prefix[i] >= '0' && prefix[i] <= '9') || (prefix[i] >= 'a' && prefix[i] <= 'f');
-        if (valid) policy = prefix.left(64);
-        Botan::secure_scrub_memory(data, length);
-        SecKeychainItemFreeContent(nullptr, data);
-        if (!valid) return failure("keychain_credential_invalid");
-    } else if (found != errSecItemNotFound) {
-        return failure("keychain_authorization_required");
-    }
-    CredentialWriter save;
-    if (!policy.isEmpty()) save = [&account, &policy, keychain](const QString& master) {
-        // Rotation preserves the existing ACL; replacing it requires another Keychain authorization.
-        if (!storeMacPassword(account, policy, master, keychain, false)) return false;
-        QString readback, error;
-        const bool verified = loadMacPassword(account, policy, &readback, &error, keychain) && readback == master;
-        wipe(readback);
-        return verified;
-    };
-    return changeMasterPassword(vault, save);
-}
-
 int runMacCommand(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--chrome-reload") == 0) {
         if (argc != 5 || getuid() == 0) return fail("invalid_arguments");
@@ -255,12 +149,12 @@ int runMacCommand(int argc, char** argv) {
                                 QString::fromLocal8Bit(argv[4]));
     }
     const bool enroll = argc > 1 && std::strcmp(argv[1], "--mac-enroll") == 0;
-    const bool create = enroll && argc == 7 && std::strcmp(argv[6], "--create") == 0;
+    const bool create = enroll && argc == 6 && std::strcmp(argv[5], "--create") == 0;
     const bool serve = argc > 1 && std::strcmp(argv[1], "--mac-serve") == 0;
     const bool check = argc > 1 && std::strcmp(argv[1], "--mac-check") == 0;
     const bool passwd = argc > 1 && std::strcmp(argv[1], "--mac-passwd") == 0;
     if (!enroll && !serve && !check && !passwd) return -1;
-    if (argc != (passwd ? 3 : (create ? 7 : 6)) || getuid() == 0) return fail("invalid_arguments");
+    if (argc != (passwd ? 3 : (create ? 6 : 5)) || getuid() == 0) return fail("invalid_arguments");
     if (!trustedInstallation()) return fail("trusted_installation_required");
     if (passwd && QFileInfo(QString::fromLocal8Bit(argv[2])).isSymLink()) return fail("unsafe_vault");
     const QFileInfo selected(QString::fromLocal8Bit(argv[2]));
@@ -272,12 +166,10 @@ int runMacCommand(int argc, char** argv) {
         std::puts(QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
         return reply.value(QStringLiteral("ok")).toBool() ? 0 : 1;
     }
-    QByteArray config, pairKey;
-    if (!readFile(QString::fromLocal8Bit(argv[3]), config, 128 * 1024)
-        || !validMacConfiguration(config)
-        || !readFile(QString::fromLocal8Bit(argv[4]), pairKey, 32) || pairKey.size() != 32)
+    QByteArray pairKey;
+    if (!readFile(QString::fromLocal8Bit(argv[3]), pairKey, 32) || pairKey.size() != 32)
         return fail("invalid_configuration");
-    const QFileInfo keyInfo(QString::fromLocal8Bit(argv[4]));
+    const QFileInfo keyInfo(QString::fromLocal8Bit(argv[3]));
     QByteArray identity;
     if (!readFile(keyInfo.absolutePath() + QLatin1Char('/') + keyInfo.completeBaseName()
                   + QStringLiteral(".identity.json"), identity, 16384)) return fail("chrome_pairing_required");
@@ -290,9 +182,9 @@ int runMacCommand(int argc, char** argv) {
     }
     if (extensionId != QString::fromLatin1(derived) || !rootOwnedTree(extension)
         || !QFileInfo(extension + QStringLiteral("/manifest.json")).isFile()) return fail("trusted_extension_required");
-    auto bindingFor = [config, pairKey, identity](const QString& selectedVault, const QString& selectedId) {
+    auto bindingFor = [pairKey, identity](const QString& selectedVault, const QString& selectedId) {
         const QJsonObject binding{{QStringLiteral("vault"), selectedVault}, {QStringLiteral("vault_id"), selectedId},
-            {QStringLiteral("config"), QString::fromLatin1(QCryptographicHash::hash(config, QCryptographicHash::Sha256).toHex())},
+            {"policy", "selected-tab-exact-host-v1"},
             {QStringLiteral("pair_key"), QString::fromLatin1(QCryptographicHash::hash(pairKey, QCryptographicHash::Sha256).toHex())},
             {QStringLiteral("chrome_identity"), QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex())}};
         return QCryptographicHash::hash(QJsonDocument(binding).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex();
@@ -310,33 +202,20 @@ int runMacCommand(int argc, char** argv) {
             return [account, policy](QString* password, QString* error) { return loadMacPassword(account, policy, password, error); };
         });
         if (!vaults.valid()) return fail("invalid_vault_registry");
-        return runMacBroker(vaults, config, pairKey, extensionId, QString::fromLocal8Bit(argv[5]));
+        return runMacBroker(vaults, pairKey, extensionId, QString::fromLocal8Bit(argv[4]));
     }
     const QByteArray account = macGrantAccount(vault);
     if (account.isEmpty()) return fail("keychain_authorization_required");
-    const QString vaultId = QString::fromLocal8Bit(argv[5]);
+    const QString vaultId = QString::fromLocal8Bit(argv[4]);
     static const QRegularExpression idPattern(QStringLiteral("\\A[a-f0-9]{32}\\z"));
     if (!idPattern.match(vaultId).hasMatch()) return fail("invalid_vault_id");
     const QByteArray policy = bindingFor(vault, vaultId);
     if (enroll) {
-        QJsonArray grants;
-        const auto sites = QJsonDocument::fromJson(config).object();
-        for (auto site = sites.constBegin(); site != sites.constEnd(); ++site) {
-            const auto data = site.value().toObject();
-            const QUrl target(data.value(QStringLiteral("steps")).toArray().first().toObject()
-                                  .value(QStringLiteral("url")).toString());
-            QJsonObject grant{{QStringLiteral("site"), site.key()},
-                              {QStringLiteral("host"), target.host()},
-                              {QStringLiteral("port"), target.port(target.scheme() == QLatin1String("https") ? 443 : 80)}};
-            if (data.contains(QStringLiteral("entry_ids")))
-                grant.insert(QStringLiteral("additional_entry_ids"), data.value(QStringLiteral("entry_ids")));
-            grants.append(grant);
-        }
         QFile terminal(QStringLiteral("/dev/tty"));
         if (!terminal.open(QIODevice::WriteOnly)) return fail("enrollment_requires_terminal");
-        terminal.write("Authorize unattended entry metadata queries and configured logins:\n");
+        terminal.write("Authorize background entry searches and form filling on hosts matching each vault entry.\n");
         terminal.write(QJsonDocument(QJsonObject{{QStringLiteral("vault"), vault}, {QStringLiteral("vault_id"), vaultId},
-            {QStringLiteral("sites"), grants}, {QStringLiteral("extension_id"), extensionId}}).toJson());
+            {QStringLiteral("extension_id"), extensionId}}).toJson());
         terminal.flush();
         terminal.close();
         if (create) {
@@ -375,6 +254,8 @@ int runMacCommand(int argc, char** argv) {
     const auto unlocked = session.handle({{QStringLiteral("op"), QStringLiteral("unlock")}}, &exit);
     if (!unlocked.value(QStringLiteral("ok")).toBool()) {
         const QString error = unlocked.value(QStringLiteral("error")).toString();
+        if (error == "keychain_locked") return fail("keychain_locked");
+        if (error == "keychain_unavailable") return fail("keychain_unavailable");
         if (error.startsWith(QStringLiteral("keychain "))) return fail("keychain_authorization_required");
         return fail("vault_unlock_failed");
     }

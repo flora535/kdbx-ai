@@ -3,11 +3,6 @@ on:
   schedule:
     - cron: '23 2 * * 3' # Wednesday 02:23 UTC
   workflow_dispatch:
-    inputs:
-      bootstrap:
-        description: Test the reviewed 2.7.12 to 2.8.0 migration
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -28,6 +23,7 @@ jobs:
       version: ${{ steps.candidate.outputs.version }}
       digest: ${{ steps.candidate.outputs.digest }}
       timestamp: ${{ steps.candidate.outputs.timestamp }}
+      legacy_grants: ${{ steps.candidate.outputs.legacy_grants }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -35,7 +31,6 @@ jobs:
       - id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
-          BOOTSTRAP: ${{ inputs.bootstrap || false }}
         run: python3 scripts/upstream.py prepare
 
   linux:
@@ -58,8 +53,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          # Exercise the original path-only grants on the first 2.8 migration.
-          ref: ${{ inputs.bootstrap && '104724983b13cf9018e69ceff668a6ece804f657' || github.sha }}
+          # Exercise the original path-only grants even when skipping straight past 2.8.
+          ref: ${{ needs.prepare.outputs.legacy_grants == 'true' && '104724983b13cf9018e69ceff668a6ece804f657' || github.sha }}
           persist-credentials: false
       - name: Build the previous public snapshot for upgrade testing
         run: |

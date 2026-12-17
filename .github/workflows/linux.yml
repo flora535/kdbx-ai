@@ -40,6 +40,7 @@ jobs:
         run: python3 scripts/upstream.py checkout
       - name: Install native build dependencies (Linux)
         run: sudo apt-get update && sudo apt-get install -y qtbase5-dev qt6-base-dev libargon2-dev zlib1g-dev python3.12-venv
+      - run: python3 scripts/sync_browser.py --check
       - run: uv sync --frozen --group test
       - name: Build and test Rust CLI
         run: |

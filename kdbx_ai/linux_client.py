@@ -64,7 +64,7 @@ def parser():
         login.add_argument("--state", type=Path, required=True)
     connector = commands.add_parser("connector", parents=[common])
     connector.add_argument("--vault", required=True)
-    connector.add_argument("connector", choices=["inbox", "openseo", "crawly", "bing"])
+    connector.add_argument("connector", choices=["inbox", "openseo", "crawly", "bing", "api-key", "token", "postgres", "ssh"])
     connector.add_argument("action", choices=["tools", "call", "backlinks", "status"])
     connector.add_argument("target", nargs="?")
     connector.add_argument("--json", default="{}", help="Read-only tool arguments as a JSON object")

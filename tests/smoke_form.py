@@ -1,4 +1,5 @@
 """Exercise the private form filler in isolated Chrome with synthetic credentials."""
+import os
 import json
 from pathlib import Path
 import unittest
@@ -10,9 +11,7 @@ from playwright.sync_api import sync_playwright
 LOGIN = "http://fixture.test/login"
 POST = "http://fixture.test/api/auth/sign-in/email"
 VALUES = {"username": "synthetic@example.test", "password": "synthetic-password"}
-STEP = {"url": LOGIN, "post_url": POST,
-        "fields": {"username": "#email", "password": "#password"}, "submit": "button[type=submit]"}
-JS_STEP = {**STEP, "javascript": True}
+PROBE = {"url": LOGIN, "mode": "login", "discover": True, "custom": {}}
 SOURCE = (Path(__file__).resolve().parents[1] / "kdbx_ai/keepassxc-form.mjs").read_text().replace(
     "export async function", "async function", 1)
 
@@ -21,7 +20,10 @@ class FormSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.playwright = sync_playwright().start()
-        cls.browser = cls.playwright.chromium.launch(channel="chrome", headless=True)
+        cls.browser = cls.playwright.chromium.launch(
+            executable_path=os.environ.get("KDA_TEST_CHROMIUM"),
+            channel="chrome" if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" else None,
+            headless=True, args=["--use-mock-keychain", "--password-store=basic", "--disable-background-networking"])
 
     @classmethod
     def tearDownClass(cls):
@@ -39,6 +41,8 @@ class FormSmoke(unittest.TestCase):
     def respond(self, route):
         if route.request.url == LOGIN:
             route.fulfill(content_type="text/html", body=self.html)
+        elif route.request.url == "http://fixture.test/inner":
+            route.fulfill(content_type="text/html", body="<body></body>")
         elif route.request.url == POST:
             route.fulfill(content_type="application/json", body='{"ok":true}')
         else:
@@ -50,9 +54,99 @@ class FormSmoke(unittest.TestCase):
                      f'<button type="submit" {button}>Sign in</button></form><script>{script}</script>')
         self.page.goto(LOGIN)
 
-    def interact(self, values=None, step=JS_STEP):
-        args = [step] if values is None else [step, values]
-        return self.page.evaluate(f"args => ({SOURCE})(...args)", args)
+    def discover(self, **options):
+        return self.page.evaluate(f"args => ({SOURCE})(args)", {**PROBE, **options})
+
+    def interact(self, values=None, step=None):
+        step = step or self.discover()
+        if not step or step.get("ambiguous"):
+            return False
+        if values is None:
+            return True
+        return self.page.evaluate(f"args => ({SOURCE})(...args)", [step, values])
+
+    def test_change_roles_shadow_dom_and_replacement(self):
+        self.html = """<div id="host"></div><script>
+          document.querySelector('#host').attachShadow({mode:'open'}).innerHTML =
+          '<form onsubmit="return false"><input type="password" autocomplete="current-password">'
+          + '<input type="password" autocomplete="new-password"><input type="password" autocomplete="new-password">'
+          + '<button>Save</button></form>';
+        </script>"""
+        self.page.goto(LOGIN)
+        step = self.discover(mode="change")
+        self.assertEqual(step["fields"], {"current": [0], "password": [1, 2]})
+        self.assertTrue(self.interact({"current": "old", "password": "new"}, step))
+        self.assertEqual(self.page.locator("input").evaluate_all("inputs => inputs.map(i => i.value)"),
+                         ["old", "new", "new"])
+        self.page.locator("input").first.evaluate("el => el.type = 'text'")
+        self.assertFalse(self.interact({"current": "old", "password": "new"}, step))
+
+    def test_password_limit_stops_before_username_fill(self):
+        self.open_form()
+        self.page.locator("#password").evaluate("input => input.maxLength = 8")
+        self.assertFalse(self.interact(VALUES))
+        self.assertEqual(self.page.locator("input").evaluate_all("els => els.map(el => el.value)"), ["", ""])
+
+    def test_frame_must_stay_visible_and_same_origin(self):
+        self.html = '<iframe src="/inner"></iframe>'
+        self.page.goto(LOGIN)
+        frame = self.page.frames[1]
+        frame.set_content('<form onsubmit="return false"><input name="email"><input type="password"><button>Login</button></form>')
+        probe = {**PROBE, "origin": "http://fixture.test"}
+        step = frame.evaluate(f"args => ({SOURCE})(args)", probe)
+        self.assertEqual(step["topUrl"], LOGIN)
+        self.assertFalse(frame.evaluate(f"args => ({SOURCE})(args)", {**probe, "origin": "https://other.invalid"}))
+        self.page.locator("iframe").evaluate("el => el.style.display = 'none'")
+        self.assertFalse(frame.evaluate(f"args => ({SOURCE})(...args)", [step, VALUES]))
+        self.assertEqual(frame.locator("input").first.input_value(), "")
+
+    def test_explicit_formless_dialog_never_triggers_a_native_get(self):
+        self.html = """<div role="dialog"><input autocomplete="username"><input type="password">
+            <button type="button" onclick="document.body.dataset.done='yes'">Sign in</button></div>"""
+        self.page.goto(LOGIN)
+        self.assertTrue(self.interact(VALUES))
+        self.assertEqual(self.page.locator("body").get_attribute("data-done"), "yes")
+        self.assertEqual(self.page.url, LOGIN)
+
+    def test_automatic_roles_and_segmented_otp(self):
+        self.open_form(extra_inputs='<input type="search" name="q"><input name="otp">')
+        self.assertEqual(self.discover()["fields"], {"username": [2], "password": [3], "otp": [1]})
+        for role, fields in [("username", '<input autocomplete="username">'),
+                             ("password", '<input type="password">'),
+                             ("otp", '<input maxlength="1">' * 6)]:
+            self.html = '<form onsubmit="return false">' + fields + '<button>Next</button></form>'
+            self.page.goto(LOGIN)
+            step = self.discover()
+            self.assertEqual(list(step["fields"]), [role])
+            self.assertTrue(self.interact({role: "123456"}, step))
+            self.assertEqual(self.page.locator('input').evaluate_all("els => els.map(e => e.value).join('')"), "123456")
+
+    def test_duplicate_forms_and_changed_fields(self):
+        self.open_form()
+        step = self.discover()
+        self.page.locator("form").evaluate("f => f.prepend(document.createElement('input'))")
+        self.assertFalse(self.interact(VALUES, step))
+        self.assertEqual(self.page.locator('#password').input_value(), '')
+        self.page.locator("form").evaluate("f => f.after(f.cloneNode(true))")
+        self.assertEqual(self.discover(), {"ambiguous": True})
+
+    def test_ignores_search_forms_hidden_fields_and_overlays(self):
+        for attributes in ('id="search-form"', 'role="search"', 'style="opacity:0"', 'inert'):
+            self.open_form(attributes)
+            self.assertFalse(self.discover())
+        self.open_form()
+        self.page.evaluate("""document.body.insertAdjacentHTML('beforeend',
+            '<div style="position:fixed;inset:0;background:white"></div>')""")
+        self.assertFalse(self.discover())
+
+    def test_custom_username_and_registration_confirmation(self):
+        self.open_form(extra_inputs='<input id="account">', script="document.querySelector('form').onsubmit = () => false")
+        self.assertEqual(self.discover(custom={"username": "#account"})["fields"]["username"], [0])
+        self.page.locator('#password').evaluate("el => el.after(el.cloneNode())")
+        self.assertEqual(self.discover(), {"ambiguous": True})
+        self.assertTrue(self.interact(VALUES, self.discover(mode="register")))
+        self.assertEqual(self.page.locator('[type=password]').evaluate_all("els => els.map(e => e.value)"),
+                         [VALUES["password"]] * 2)
 
     def test_javascript_form_without_method_or_action(self):
         self.open_form(script=f"""
@@ -87,21 +181,13 @@ class FormSmoke(unittest.TestCase):
         """)
         self.page.locator('#password').evaluate("input => input.autocomplete = 'new-password'")
         self.assertFalse(self.interact())
-        step = {**JS_STEP, "mode": "register", "fixed_fields": [{"selector": "#name", "value": "Synthetic Company"}]}
+        self.page.locator('#name').fill("Synthetic Company")
+        step = self.discover(mode="register")
         self.assertTrue(self.interact(step=step))
         with self.page.expect_request(POST) as submitted:
             self.assertTrue(self.interact(VALUES, step))
         self.assertEqual(submitted.value.post_data_json,
                          {"name": "Synthetic Company", "email": VALUES['username'], "password": VALUES['password']})
-
-    def test_public_fields_cannot_replace_a_password_or_duplicate_a_secret_field(self):
-        for selector in ['#password', '#email']:
-            with self.subTest(selector=selector):
-                self.open_form()
-                step = {**JS_STEP, "mode": "register", "fixed_fields": [{"selector": selector, "value": "public"}]}
-                self.assertFalse(self.interact(step=step))
-                self.assertFalse(self.interact(VALUES, step))
-                self.assertEqual(self.page.locator('#password').input_value(), '')
 
     def test_missing_javascript_handler_cannot_trigger_native_submission(self):
         self.open_form()
@@ -157,14 +243,8 @@ class FormSmoke(unittest.TestCase):
 
     def test_disabled_native_submit_is_rejected_before_fill(self):
         self.open_form(f'method="post" action="{POST}"', button="disabled")
-        self.assertFalse(self.interact(step=STEP))
-        self.assertFalse(self.interact(VALUES, STEP))
-        self.assertEqual(self.page.locator('#password').input_value(), "")
-
-    def test_implicit_form_is_rejected_without_opt_in(self):
-        self.open_form()
-        self.assertFalse(self.interact(step=STEP))
-        self.assertFalse(self.interact(VALUES, STEP))
+        self.assertTrue(self.discover())  # An empty CAPTCHA page can still be handed back.
+        self.assertFalse(self.interact(VALUES))
         self.assertEqual(self.page.locator('#password').input_value(), "")
 
     def test_submit_handler_changing_method_cannot_trigger_default_get(self):
@@ -178,24 +258,23 @@ class FormSmoke(unittest.TestCase):
     def test_existing_native_post(self):
         self.open_form(f'method="post" action="{POST}"')
         with self.page.expect_request(POST) as submitted:
-            self.assertTrue(self.interact(VALUES, STEP))
+            self.assertTrue(self.interact(VALUES))
         self.assertEqual(submitted.value.method, "POST")
         self.assertEqual(parse_qs(submitted.value.post_data),
                          {"email": [VALUES["username"]], "password": [VALUES["password"]]})
 
     def test_unsafe_forms_are_rejected_before_fill(self):
-        for attributes, button, step in (
-            ('method="get"', "", JS_STEP),
-            (f'method="post" action="{LOGIN}"', "", JS_STEP),
-            ("", 'formmethod="get"', JS_STEP),
-            ("", f'formaction="{POST}"', JS_STEP),
-            ('target="_blank"', "", JS_STEP),
-            ("", "", {**JS_STEP, "post_url": "https://unapproved.invalid/login"}),
+        for attributes, button in (
+            ('method="get"', ""),
+            ('method="post" action="https://unapproved.invalid"', ""),
+            ("", 'formmethod="get"'),
+            ("", f'formaction="{POST}"'),
+            ('target="_blank"', ""),
         ):
             with self.subTest(attributes=attributes, button=button):
                 self.open_form(attributes, button=button)
-                self.assertFalse(self.interact(step=step))
-                self.assertFalse(self.interact(VALUES, step))
+                self.assertFalse(self.interact())
+                self.assertFalse(self.interact(VALUES))
                 self.assertEqual(self.page.locator('#password').input_value(), "")
 
     def test_changed_destination_stops_before_password_fill(self):
@@ -209,15 +288,15 @@ class FormSmoke(unittest.TestCase):
         self.assertEqual(self.page.locator('#password').input_value(), "")
 
     def test_base_target_cannot_open_an_untracked_window(self):
-        for attributes, step in (("", JS_STEP), (f'method="post" action="{POST}"', STEP)):
+        for attributes in ("", f'method="post" action="{POST}"'):
             with self.subTest(attributes=attributes):
                 self.open_form(attributes)
                 self.page.locator('head').evaluate("head => head.innerHTML = '<base target=\"_blank\">'")
-                self.assertFalse(self.interact(step=step))
-                self.assertFalse(self.interact(VALUES, step))
+                self.assertFalse(self.interact())
+                self.assertFalse(self.interact(VALUES))
                 self.assertEqual(self.page.locator('#password').input_value(), "")
                 self.page.locator('form').evaluate("form => form.target = '_self'")
-                self.assertTrue(self.interact(step=step))
+                self.assertTrue(self.interact())
 
 
 if __name__ == "__main__":

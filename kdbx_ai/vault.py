@@ -10,6 +10,13 @@ from .protocol import Failure, MAX_MESSAGE, decode, send
 MAX_UNLOCK_FD = 1_000_000
 
 VAULT_ERRORS = {
+    **{code: code for code in (
+        "version_conflict", "request_conflict", "invalid_group", "invalid_request", "invalid_history",
+        "invalid_entry_state", "entry_unavailable", "operation_pending", "operation_state_conflict",
+        "operation_conflict", "unknown_operation", "recycle_disabled", "already_recycled", "protected_field",
+        "duplicate_group", "duplicate_account", "backup_failed", "commit_uncertain", "vault_busy",
+        "generation_failed", "vault_verification_failed", "ambiguous_group", "ambiguous_entry",
+    )},
     "invalid connector credential": "invalid_connector_credential",
     "secure input unavailable": "unlock_secure_input_unavailable",
     "secure input lost": "unlock_secure_input_lost",

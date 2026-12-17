@@ -77,6 +77,24 @@ int main(int argc, char** argv) {
     CHECK(vaults.entries("", 0, QString(32, 'f'))["error"].toString() == "unknown_vault");
     CHECK(vaults.entries("", 0, missing)["ok"].toBool() == false);
     CHECK(vaults.entries("", 0, bid)["entries"].toArray().first().toObject()["vault_name"] == "Work");
+    int reads = 0;
+    VaultCollection lifetime({record(aid, "Personal", a)}, [&](const QString&, const QString&) {
+        return ChildSession::CredentialSource([&](QString* value, QString* error) {
+            if (++reads == 1) { *error = "unavailable"; return false; }
+            *value = "synthetic-master";
+            return true;
+        });
+    });
+    CHECK(!lifetime.session(aid) && !lifetime.session(aid) && reads == 1);
+    lifetime.beginRequest();
+    CHECK(lifetime.session(aid) && reads == 2);
+    const auto now = VaultCollection::Clock::now();
+    lifetime.expireIdle(now + std::chrono::minutes(4));
+    CHECK(lifetime.status()["status"] == "ready" && reads == 2);
+    lifetime.expireIdle(now + std::chrono::minutes(5));
+    CHECK(lifetime.session(aid) && reads == 3);
+    lifetime.releaseAll();
+    CHECK(reads == 3 && lifetime.session(aid) && reads == 4);
     VaultCollection duplicate({record(aid, "One", a), record(bid, "Alias", a)}, factory);
     CHECK(!duplicate.valid());
     std::puts("Multi-vault isolation, copied UUIDs, pagination and partial failures verified.");

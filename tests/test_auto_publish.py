@@ -120,7 +120,7 @@ class AutomaticPushTests(unittest.TestCase):
         stub.write_text('#!/bin/sh\nset -eu\n[ "$1" = api ]\ncase "$2" in */jobs) cat "$KDA_TEST_API/$2";; *) cat "$KDA_TEST_API/${2%/*}/info";; esac\n')
         stub.chmod(0o700)
         self.env['KDA_TEST_API'] = str(self.root / 'mock')
-        self.advance_cloud(*upstream.BOOTSTRAP[1:], '123')
+        self.advance_cloud('2.8.0', upstream.REVIEWED_2_8_0_SHA256, '123')
         self.config['freeze']['blobs'].append(self.git('--git-dir=' + str(self.remote), 'rev-parse',
                                                        self.tip() + ':' + upstream.LOCK))
         self.save_config()
@@ -155,10 +155,14 @@ class AutomaticPushTests(unittest.TestCase):
     def test_sync_multiple_updates_then_noop_and_reject_stale_branch(self):
         self.cloud_fixture()
         self.advance_cloud('2.8.1', '2' * 64, '124')
+        self.advance_cloud('2.10.0', '3' * 64, '125')
+        self.advance_cloud('3.0.0', '4' * 64, '126')
         cloud = self.tip()
         self.git('sync-keepassxc')
         self.assertEqual(self.git('rev-parse', 'public'), cloud)
-        self.assertEqual(self.git('show', 'HEAD:keepassxc/core-version.txt'), '0.5.3')
+        self.assertEqual(self.git('show', 'HEAD:keepassxc/core-version.txt'), '0.5.5')
+        self.assertEqual(json.loads(self.git('show', 'HEAD:' + upstream.LOCK)),
+                         {'version': '3.0.0', 'sha256': '4' * 64})
         synced = self.git('rev-parse', 'HEAD')
         self.git('push')
         self.git('sync-keepassxc')

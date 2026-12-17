@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import sys
 import tempfile
 import time
 import unittest
@@ -68,7 +69,11 @@ class VaultTests(unittest.TestCase):
         child = self.unlock()
         reply = child.request("login", id=self.entry_id)
         self.assertTrue(reply["password"] == self.password, "password reference did not resolve")
-        self.assertEqual(set(reply), {"ok", "username", "password", "has_otp", "domain"})
+        fields = {"ok", "username", "password", "has_otp", "domain"}
+        if sys.platform == "darwin":
+            fields.add("origin")
+            self.assertEqual(reply["origin"], "https://fixture.example")
+        self.assertEqual(set(reply), fields)
         self.assertEqual(reply["domain"], "fixture.example")
         self.assertTrue(reply["has_otp"] is True)
         before = int(time.time())
@@ -79,6 +84,18 @@ class VaultTests(unittest.TestCase):
         for blocked in ("show", "export", "list", "get-field"):
             with self.assertRaises(Failure):
                 child.request(blocked, id=self.entry_id)
+
+    def test_rejects_recursive_and_cross_field_references(self):
+        db = PyKeePass(self.file, password=self.master)
+        reference = db.find_entries(title="Reference", first=True)
+        source = db.find_entries(title="Reference source", first=True)
+        source.password = "{REF:P@I:" + reference.uuid.hex + "}"
+        other = db.add_entry(db.root_group, "Other", "{REF:P@I:" + source.uuid.hex + "}", "synthetic", URL)
+        db.save()
+        child = self.unlock()
+        for uuid in (reference.uuid, other.uuid):
+            with self.assertRaisesRegex(Failure, "entry_unavailable"):
+                child.request("login", id=uuid.hex)
 
     def test_metadata_search_and_pagination(self):
         db = PyKeePass(self.file, password=self.master)
@@ -93,6 +110,8 @@ class VaultTests(unittest.TestCase):
             db.add_entry(team, f"Page fixture {count}", "example", self.password)
         db.save()
         child = self.unlock()
+        for item in (duplicate, protected):
+            self.assertNotIn("origin", child.request("login", id=item.uuid.hex))
         result = child.request("entries", query="referenCe US", offset=0)
         self.assertEqual(result, {"ok": True, "next_offset": None, "entries": [
             {"id": duplicate.uuid.hex, "title": "Reference", "groups": [db.root_group.name, "Team US"],

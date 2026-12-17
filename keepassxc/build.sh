@@ -11,10 +11,13 @@ read_lock() {
 }
 version=$(read_lock version)
 digest=$(read_lock sha256)
-[[ "$version" =~ ^2\.(7|8)\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
-if [[ "$version" == 2.7.* ]]; then
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
+# Match the Qt boundary in CMakeLists.txt without capping future KeePassXC versions.
+if [[ "$version" =~ ^([01]\.|2\.[0-7]\.) ]]; then
+    qt_major=5
     qt="${QT5_PREFIX:-}"
 else
+    qt_major=6
     qt="${QT6_PREFIX:-}"
 fi
 jobs="${KDBX_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN || printf 2)}"
@@ -56,7 +59,7 @@ fetch() {
     fi
 }
 
-if [[ "$platform" == Darwin && -z "$qt" && "$version" == 2.8.* ]]; then
+if [[ "$platform" == Darwin && -z "$qt" && "$qt_major" == 6 ]]; then
     qt_source="$sources/qtbase-everywhere-src-6.11.3"
     qt_archive="$qt_source.tar.xz"
     qt_build="$build/qtbase-6.11.3-static"

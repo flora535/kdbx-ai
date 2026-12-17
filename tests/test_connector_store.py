@@ -16,6 +16,7 @@ from pykeepass import PyKeePass, create_database
 from kdbx_ai import connector_store
 from kdbx_ai.connector_store import migrate, readblob, update
 from kdbx_ai.protocol import Failure
+from kdbx_fixture import add_fields, check_fields, check_sibling
 
 
 VAULT_ID = "a" * 32
@@ -117,6 +118,68 @@ class ConnectorStoreTests(unittest.TestCase):
         self.assertEqual(len(backups), 3)
         self.assertEqual(len({path.name for path in backups}), 3)
         self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in backups))
+
+    def test_update_preserves_history_fields_and_shared_attachments(self):
+        entry_id = UUID(migrate(self.config, self.source, VAULT_ID))
+        db = PyKeePass(self.database, password=MASTER)
+        sibling = add_fields(db, db.find_entries(uuid=entry_id, first=True))
+        db.save()
+        before = set(self.backups())
+        changed = {**LEGACY, "bing": {"key": "synthetic-key"}}
+        update(self.config, VAULT_ID, lambda _: changed)
+        backup, = set(self.backups()) - before
+        for path, payload in ((self.database, changed), (backup, LEGACY)):
+            with self.subTest(path=path.name):
+                reopened = PyKeePass(path, password=MASTER)
+                entry = reopened.find_entries(uuid=entry_id, first=True)
+                self.assertTrue(json.loads(entry.password) == payload)
+                check_fields(self, reopened, entry)
+                check_sibling(self, reopened, sibling)
+                if path == self.database:
+                    previous, = entry.history
+                    self.assertTrue(json.loads(previous.password) == LEGACY)
+                    check_fields(self, reopened, previous)
+
+    def test_replace_failure_keeps_original_and_readable_backup(self):
+        migrate(self.config, self.source, VAULT_ID)
+        original = self.database.read_bytes()
+        before = set(self.backups())
+        with mock.patch.object(connector_store.os, "replace", side_effect=OSError) as replace:
+            with self.assertRaisesRegex(Failure, "^save_failed$"):
+                update(self.config, VAULT_ID, lambda _: {"new": {}})
+        self.assertEqual(replace.call_args.args[1], self.database)
+        self.assertEqual(self.database.read_bytes(), original)
+        self.assertEqual(readblob(self.config, VAULT_ID), LEGACY)
+        backup, = set(self.backups()) - before
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertFalse(list(self.root.glob(".connector-*")))
+
+    def test_unreadable_stage_is_never_installed(self):
+        migrate(self.config, self.source, VAULT_ID)
+        original = self.database.read_bytes()
+        with mock.patch.object(connector_store, "_save", side_effect=lambda db, path: path.write_bytes(b"broken")):
+            with self.assertRaisesRegex(Failure, "^database_unreadable$"):
+                update(self.config, VAULT_ID, lambda _: {"new": {}})
+        self.assertEqual(self.database.read_bytes(), original)
+        self.assertFalse(list(self.root.glob(".connector-*")))
+
+    def test_change_after_replace_reports_uncertain_commit_without_overwriting_other_writer(self):
+        migrate(self.config, self.source, VAULT_ID)
+        original = self.database.read_bytes()
+        before = set(self.backups())
+        replace = os.replace
+
+        def concurrent_replace(stage, target):
+            replace(stage, target)
+            if target == self.database:
+                target.write_bytes(b"other writer")
+
+        with mock.patch.object(connector_store.os, "replace", side_effect=concurrent_replace):
+            with self.assertRaisesRegex(Failure, "^commit_uncertain$"):
+                update(self.config, VAULT_ID, lambda _: {"new": {}})
+        self.assertEqual(self.database.read_bytes(), b"other writer")
+        backup, = set(self.backups()) - before
+        self.assertEqual(backup.read_bytes(), original)
 
     def test_wrong_master_cannot_change_database_or_config(self):
         migrate(self.config, self.source, VAULT_ID)

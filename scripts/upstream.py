@@ -14,7 +14,7 @@ UPSTREAM = "keepassxreboot/keepassxc"
 LOCK = "keepassxc/upstream.json"
 VERSION_FILES = ("Cargo.toml", "Cargo.lock", "kdbx_ai/__init__.py", "keepassxc/core-version.txt")
 PATHS = (LOCK, *VERSION_FILES)
-BOOTSTRAP = ("2.7.12", "2.8.0", "ea44ba7ced55c8437eade22e6ed22b3c48950220a789d63f422b23c401f95db8")
+REVIEWED_2_8_0_SHA256 = "ea44ba7ced55c8437eade22e6ed22b3c48950220a789d63f422b23c401f95db8"
 WORKFLOW = ".github/workflows/upstream.yml"
 IDENTITY = "KDBX AI Contributors <contributors@kdbx-ai.invalid>"
 MESSAGE = r"Update KeePassXC to ([0-9.]+) \(Actions ([1-9][0-9]*)/([1-9][0-9]*)\)\n"
@@ -34,9 +34,8 @@ def candidate_files(files, release, digest):
     current = json.loads(files[LOCK])
     if version(release) <= version(current["version"]):
         raise ValueError("upstream_downgrade_or_unchanged")
-    if (version(release)[:2] != version(current["version"])[:2]
-            and (current["version"], release, digest) != BOOTSTRAP):
-        raise ValueError("manual_core_migration_required")
+    if release == "2.8.0" and digest != REVIEWED_2_8_0_SHA256:
+        raise ValueError("unexpected_source_digest")
     matches = re.findall(r'^version = "(\d+\.\d+\.\d+)"$', files["Cargo.toml"], re.M)
     if len(matches) != 1:
         raise ValueError("invalid_frontend_version")
@@ -120,19 +119,13 @@ def run_timestamp(info):
     return str(int(datetime.fromisoformat(info["run_started_at"].replace("Z", "+00:00")).timestamp()))
 
 
-def discover(current, bootstrap):
-    if bootstrap:
-        if current != BOOTSTRAP[0]:
-            raise ValueError("unexpected_bootstrap_base")
-        return BOOTSTRAP[1:]
+def discover(current):
     latest = json.loads(subprocess.check_output(["gh", "api", f"repos/{UPSTREAM}/releases/latest"]))
     if latest["draft"] or latest["prerelease"]:
         raise ValueError("stable_release_required")
     release = latest["tag_name"]
     if version(release) <= version(current):
         return None
-    if version(release)[:2] != version(current)[:2]:
-        raise ValueError("manual_core_migration_required")
     digest = hashlib.sha256()
     total = 0
     url = f"https://codeload.github.com/{UPSTREAM}/tar.gz/refs/tags/{release}"
@@ -152,7 +145,8 @@ def main(mode):
             or env["GITHUB_EVENT_NAME"] not in ("schedule", "workflow_dispatch")):
         raise ValueError("expected_public_main")
     if mode == "prepare":
-        found = discover(json.loads(Path(LOCK).read_text())["version"], env.get("BOOTSTRAP") == "true")
+        current = json.loads(Path(LOCK).read_text())["version"]
+        found = discover(current)
         if not found:
             print("Already tracking the latest stable release.")
             return
@@ -165,6 +159,8 @@ def main(mode):
     sha = candidate(".", base, release, digest, env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], timestamp)
     if mode == "prepare":
         with open(env["GITHUB_OUTPUT"], "a") as out:
+            legacy_grants = version(current) < (2, 8, 0) <= version(release)
+            print(f"legacy_grants={str(legacy_grants).lower()}", file=out)
             print(f"sha={sha}\nversion={release}\ndigest={digest}\ntimestamp={timestamp}", file=out)
     elif mode == "checkout" and sha == env["EXPECTED_SHA"]:
         git(".", "checkout", "--detach", sha)

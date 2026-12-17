@@ -36,6 +36,22 @@ class MultiVaultTests(unittest.TestCase):
         self.assertEqual(len(found), 50)
         self.assertEqual(len(set(found)), 50)
 
+    def test_management_scopes_before_opening_and_rejects_injected_fields(self):
+        message = {"op": "manage", "args": {"action": "info"}}
+        with mock.patch("kdbx_ai.linux_service.Vault") as vault, mock.patch(
+                "kdbx_ai.linux_service.open_master", return_value=9):
+            with self.assertRaisesRegex(Failure, "vault_required"):
+                self.broker.handle(message)
+            with self.assertRaisesRegex(Failure, "invalid_request"):
+                self.broker.handle({**message, "vault_id": self.b, "owner": True})
+            vault.assert_not_called()
+            vault.return_value.request.side_effect = [{"ok": True}, {"ok": True, "version": "f"*64}]
+            result, _ = self.broker.handle({**message, "vault_id": self.b})
+            self.assertEqual(result["vault_id"], self.b)
+            self.assertEqual(vault.call_args.args[1], "/Work.kdbx")
+            vault.return_value.request.assert_called_with("manage", args={"action": "info"})
+            vault.return_value.close.assert_called_once()
+
     def test_login_requires_both_ids_and_never_falls_back(self):
         a, b = [mock.Mock(return_value=({"ok": True}, None)) for _ in range(2)]
         self.broker.brokers[self.a].handle, self.broker.brokers[self.b].handle = a, b

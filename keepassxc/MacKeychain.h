@@ -10,6 +10,7 @@ int runMacCommand(int argc, char** argv);
 #include <QJsonObject>
 #include <QString>
 
+QString macKeychainUnavailable(SecKeychainRef keychain = nullptr);
 QByteArray macGrantAccount(const QString& vault);
 bool loadMacPassword(const QByteArray& account, const QByteArray& policy, QString* password,
                      QString* error, SecKeychainRef keychain = nullptr);

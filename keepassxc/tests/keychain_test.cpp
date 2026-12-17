@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <cstdio>
+#include <unistd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 
@@ -59,8 +60,12 @@ int main(int argc, char** argv) {
             bool exit = false;
             reply = session.handle({{QStringLiteral("op"), QStringLiteral("unlock")}}, &exit);
             if (reply.value(QStringLiteral("ok")).toBool()) {
+                // Simulate abrupt process loss after a successful credential read.
+                if (operation == QLatin1String("abandon")) ::_exit(73);
                 if (operation == QLatin1String("lock-running") && SecKeychainLock(keychain) != errSecSuccess)
                     reply = {{QStringLiteral("ok"), false}};
+                else if (const auto error = macKeychainUnavailable(keychain); !error.isEmpty())
+                    reply = QJsonObject{{"ok", false}, {"error", error}};
                 else
                     reply = session.handle({{QStringLiteral("op"), QStringLiteral("entries")},
                         {QStringLiteral("query"), QStringLiteral("Fixture")}, {QStringLiteral("offset"), 0}}, &exit);

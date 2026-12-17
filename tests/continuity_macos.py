@@ -78,7 +78,7 @@ def main():
     run("sudo", "install", "-d", "-m", "755", foreign.parent)
     run("sudo", "install", "-m", "755", other, foreign)
     for path, vault_id in zip(vaults, result["multi_vault_ids"], strict=True):
-        reply = subprocess.run([foreign, "--mac-check", path, support / "sites.json", support / "native-host.key",
+        reply = subprocess.run([foreign, "--mac-check", path, support / "native-host.key",
                                 vault_id], capture_output=True, timeout=20)
         assert reply.returncode and json.loads(reply.stdout)["error"] == "keychain_authorization_required"
     print("Another certificate with the same name and broker ID was denied for both vaults.")

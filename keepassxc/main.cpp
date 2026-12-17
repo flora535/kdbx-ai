@@ -23,6 +23,8 @@
 #endif
 #include <QByteArray>
 #include <QDir>
+#include <QSet>
+#include <botan/mem_ops.h>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -147,6 +149,38 @@ int main(int argc, char** argv)
     QCoreApplication::setApplicationName(QStringLiteral("kdbx-ai-child"));
     QCoreApplication::setApplicationVersion(QStringLiteral(KDBX_AI_VERSION));
 
+    if (argc == 6 && std::strcmp(argv[1], "--owner") == 0) {
+        const auto run = [&]() -> QJsonObject {
+            const QFileInfo file(QString::fromLocal8Bit(argv[2]));
+            const auto action = QString::fromLatin1(argv[3]);
+            const auto id = QString::fromLatin1(argv[4]);
+            const auto field = QString::fromUtf8(argv[5]);
+            const QSet<QString> destructive{"purge", "purge-group", "empty-trash", "delete-history", "clear-history", "remove-totp"};
+            const QSet<QString> inputs{"totp", "password", "field", "add-url"};
+            if (!file.isAbsolute() || file.isSymLink() || !file.isFile()
+                || (!destructive.contains(action) && !inputs.contains(action)))
+                return errorObject("invalid_request");
+            ChildSession owner(file.canonicalFilePath(), [](QString* password, QString* reason) {
+                if (promptVaultValue("Current KDBX master password: ", *password)) return true;
+                *reason = "cancelled";
+                return false;
+            });
+            bool exit = false;
+            auto opened = owner.handle({{"op", "unlock"}}, &exit);
+            if (!opened.value("ok").toBool()) return errorObject("owner_authentication_failed");
+            QString value;
+            const auto label = destructive.contains(action)
+                ? "Type the action name to confirm the destructive operation: " : "Private value: ";
+            if (!promptVaultValue(label, value) || (destructive.contains(action) && value != action))
+                return errorObject("cancelled");
+            const auto result = owner.ownerAction(action, id, value, field);
+            Botan::secure_scrub_memory(value.data(), size_t(value.size()) * sizeof(QChar));
+            return result;
+        };
+        const auto reply = run();
+        writeResponse(reply);
+        return reply.value("ok").toBool() ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
         std::printf("kdbx-ai-vault %s\n", KDBX_AI_VERSION);
         return 0;

@@ -1,0 +1,20 @@
+# Use the pinned upstream generator without desktop Resource path discovery.
+set(words "${KEEPASSXC_SRC}/../share/wordlists/eff_large.wordlist")
+file(SHA256 "${words}" word_digest)
+if(NOT word_digest STREQUAL "df895130803573b14caa684e8cba982a9ed21f4898c98c711f204acf600efedd")
+    message(FATAL_ERROR "Review the new KeePassXC EFF word list before enabling generation")
+endif()
+file(READ "${KEEPASSXC_SRC}/core/PassphraseGenerator.cpp" generator)
+set(lookup "resources()->wordlistPath(PassphraseGenerator::DefaultWordList)")
+string(FIND "${generator}" "${lookup}" index)
+if(index EQUAL -1)
+    message(FATAL_ERROR "Upstream word list lookup has changed")
+endif()
+string(REPLACE "${lookup}" "QStringLiteral(\":/kda/eff_large.wordlist\")" generator "${generator}")
+string(REPLACE "#include \"PassphraseGenerator.h\"" "#include \"core/PassphraseGenerator.h\"" generator "${generator}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/PassphraseGenerator.cpp" "${generator}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/words.qrc"
+    "<RCC><qresource prefix=\"/kda\"><file alias=\"eff_large.wordlist\">${words}</file></qresource></RCC>")
+set_target_properties(kdbx_ai_core PROPERTIES AUTORCC ON)
+target_sources(kdbx_ai_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/PassphraseGenerator.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}/words.qrc")

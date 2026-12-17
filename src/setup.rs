@@ -15,7 +15,6 @@ const LABEL: &str = "com.kdbx-ai.agent";
 struct Progress {
     vault: PathBuf,
     create: bool,
-    config: PathBuf,
     key: PathBuf,
     enrolled_version: Option<String>,
 }
@@ -30,7 +29,7 @@ fn load(file: &Path) -> Result<Option<Progress>> {
     }
     let state: Progress = serde_json::from_slice(&util::read_private(file, 65536)?)?;
     anyhow::ensure!(
-        state.vault.is_absolute() && state.config.is_absolute() && state.key.is_absolute(),
+        state.vault.is_absolute() && state.key.is_absolute(),
         "invalid_setup_progress"
     );
     Ok(Some(state))
@@ -41,7 +40,7 @@ fn paused() -> Result<()> {
     Ok(())
 }
 
-pub fn run(config: Option<PathBuf>, key: Option<PathBuf>, reconfigure: bool) -> Result<()> {
+pub fn run(key: Option<PathBuf>, reconfigure: bool) -> Result<()> {
     anyhow::ensure!(
         cfg!(target_os = "macos") && util::uid() != 0,
         "run_setup_as_login_user"
@@ -64,10 +63,6 @@ pub fn run(config: Option<PathBuf>, key: Option<PathBuf>, reconfigure: bool) -> 
     lock.try_lock_exclusive().context("setup_already_running")?;
     let state_file = folder.join("setup.json");
     let mut state = load(&state_file)?;
-    let shared_config = config
-        .clone()
-        .or_else(|| state.as_ref().map(|s| s.config.clone()))
-        .unwrap_or(folder.join("sites.json"));
     let shared_key = key
         .clone()
         .or_else(|| state.as_ref().map(|s| s.key.clone()))
@@ -76,14 +71,11 @@ pub fn run(config: Option<PathBuf>, key: Option<PathBuf>, reconfigure: bool) -> 
         && state
             .as_ref()
             .is_some_and(|s| s.enrolled_version.as_deref() == Some(util::VERSION))
-        && crate::cli::ready()
+        && let Some(status) = crate::cli::service_status()?
+        && status["ok"] == true
+        && status["status"] == "ready"
     {
         let registry = vaults::Registry::load(&vaults::path()?)?;
-        let status = crate::cli::request(
-            &PathBuf::from(format!("/tmp/kdbx-ai-{}/request.sock", util::uid())),
-            &serde_json::json!({"op":"status"}),
-            Duration::from_millis(500),
-        )?;
         let names = registry
             .vaults
             .iter()
@@ -114,7 +106,7 @@ pub fn run(config: Option<PathBuf>, key: Option<PathBuf>, reconfigure: bool) -> 
             Some(2) => {
                 let saved = state.as_ref().unwrap();
                 for vault in registry.vaults {
-                    enroll(&vault.path, &saved.config, &saved.key, false, true)?;
+                    enroll(&vault.path, &saved.key, false, true)?;
                 }
                 return tui::complete(
                     "Background unlock is ready",
@@ -184,15 +176,11 @@ pub fn run(config: Option<PathBuf>, key: Option<PathBuf>, reconfigure: bool) -> 
         state = Some(Progress {
             vault,
             create,
-            config: shared_config,
             key: shared_key,
             enrolled_version: None,
         });
     }
     let mut state = state.unwrap();
-    if let Some(config) = config {
-        state.config = absolute(&config)?;
-    }
     if let Some(key) = key {
         state.key = absolute(&key)?;
     }
@@ -249,6 +237,8 @@ pub fn run(config: Option<PathBuf>, key: Option<PathBuf>, reconfigure: bool) -> 
 fn explain(error: &anyhow::Error) -> &str {
     match error.to_string().as_str() {
         "vault_authentication_failed" => "The master password could not unlock this vault.",
+        "keychain_locked" => "Unlock your login keychain before trying again.",
+        "keychain_unavailable" => "The default keychain is unavailable.",
         "keychain_enrollment_failed" => {
             "Keychain authorization is incomplete. Check the system authorization prompt."
         }
@@ -289,7 +279,7 @@ fn resolve_vault(value: &str) -> Result<PathBuf> {
     path.canonicalize().context("vault_unreadable")
 }
 
-pub fn agent(registry: &Path, config: &Path, key: &Path, child: &Path) -> Result<()> {
+pub fn agent(registry: &Path, key: &Path, child: &Path) -> Result<()> {
     let folder = util::home()?.join("Library/LaunchAgents");
     util::private_dir(&folder)?;
     let path = folder.join(format!("{LABEL}.plist"));
@@ -304,7 +294,6 @@ pub fn agent(registry: &Path, config: &Path, key: &Path, child: &Path) -> Result
         child.to_string_lossy().into_owned(),
         "--mac-serve".into(),
         registry.to_string_lossy().into_owned(),
-        config.to_string_lossy().into_owned(),
         key.to_string_lossy().into_owned(),
         String::new(),
     ];
@@ -339,7 +328,6 @@ pub fn agent(registry: &Path, config: &Path, key: &Path, child: &Path) -> Result
         .stderr(Stdio::null())
         .status()?
         .success()
-        || crate::cli::ready()
     {
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
@@ -356,48 +344,56 @@ pub fn agent(registry: &Path, config: &Path, key: &Path, child: &Path) -> Result
     Ok(())
 }
 
-pub fn enroll(vault: &Path, config: &Path, key: &Path, create: bool, reuse: bool) -> Result<Value> {
+pub fn enroll(vault: &Path, key: &Path, create: bool, reuse: bool) -> Result<Value> {
     let child = util::child()?;
-    enroll_with_child(&child, vault, config, key, create, reuse)
+    enroll_with_child(&child, vault, key, create, reuse)
 }
 
 pub fn enroll_with_child(
     child: &Path,
     vault: &Path,
-    config: &Path,
     key: &Path,
     create: bool,
     reuse: bool,
 ) -> Result<Value> {
-    ensure_shared_connection(config, key)?;
+    ensure_shared_connection(key)?;
     let selected = vaults::register(vault)?;
-    if reuse
-        && !create
-        && Command::new(child)
+    if reuse && !create {
+        let check = Command::new(child)
             .arg("--mac-check")
-            .args([vault, config, key])
+            .args([vault, key])
             .arg(&selected.id)
-            .stdout(Stdio::null())
-            .status()?
-            .success()
-    {
-        register_agent(vault, config, key, child)?;
-        return Ok(serde_json::json!({"ok":true,"status":"enrolled"}));
+            .output()?;
+        if check.status.success() {
+            register_agent(vault, key, child)?;
+            return Ok(serde_json::json!({"ok":true,"status":"enrolled"}));
+        }
+        let failure: Value =
+            serde_json::from_slice(&check.stdout).context("invalid_native_reply")?;
+        check_keychain(&failure)?;
     }
     let mut command = Command::new(child);
     command
         .arg("--mac-enroll")
-        .args([vault, config, key])
+        .args([vault, key])
         .arg(&selected.id);
     if create {
         command.arg("--create");
     }
     let reply = util::native(&mut command)?;
-    register_agent(vault, config, key, child)?;
+    register_agent(vault, key, child)?;
     Ok(reply)
 }
 
-fn ensure_shared_connection(config: &Path, key: &Path) -> Result<()> {
+pub(crate) fn check_keychain(reply: &Value) -> Result<()> {
+    match reply["error"].as_str() {
+        Some("keychain_locked") => bail!("keychain_locked"),
+        Some("keychain_unavailable") => bail!("keychain_unavailable"),
+        _ => Ok(()),
+    }
+}
+
+fn ensure_shared_connection(key: &Path) -> Result<()> {
     let existing_agent = util::home()?.join("Library/LaunchAgents/com.kdbx-ai.agent.plist");
     if existing_agent.try_exists()? {
         let agent: plist::Value = plist::from_bytes(&util::read_private(&existing_agent, 65536)?)?;
@@ -406,24 +402,27 @@ fn ensure_shared_connection(config: &Path, key: &Path) -> Result<()> {
             .and_then(|a| a.get("ProgramArguments"))
             .and_then(plist::Value::as_array)
             .context("invalid_launch_agent")?;
-        for (index, selected) in [(3, config), (4, key)] {
-            let existing = arguments
-                .get(index)
-                .and_then(plist::Value::as_string)
-                .context("invalid_launch_agent")?;
-            anyhow::ensure!(
-                Path::new(existing).canonicalize()? == selected.canonicalize()?,
-                "shared_configuration_required"
-            );
-        }
+        // The installed agent may still have a site file before the pairing key.
+        anyhow::ensure!(
+            matches!(arguments.len(), 5 | 6) && arguments[1].as_string() == Some("--mac-serve"),
+            "invalid_launch_agent"
+        );
+        let existing = arguments
+            .get(arguments.len() - 2)
+            .and_then(plist::Value::as_string)
+            .context("invalid_launch_agent")?;
+        anyhow::ensure!(
+            Path::new(existing).canonicalize()? == key.canonicalize()?,
+            "shared_connection_required"
+        );
     }
     Ok(())
 }
 
-fn register_agent(vault: &Path, config: &Path, key: &Path, child: &Path) -> Result<()> {
+fn register_agent(vault: &Path, key: &Path, child: &Path) -> Result<()> {
     let file = vaults::path()?;
     vaults::register(vault)?;
-    agent(&file, config, key, &stable_child(child))
+    agent(&file, key, &stable_child(child))
 }
 
 fn stable_child(child: &Path) -> PathBuf {
@@ -439,16 +438,7 @@ fn stable_child(child: &Path) -> PathBuf {
 }
 
 fn authorize(state: &Progress, cli: &Path) -> Result<()> {
-    ensure_shared_connection(&state.config, &state.key)?;
-    if !state.config.try_exists()? {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&state.config)?;
-        use std::io::Write;
-        (&file).write_all(b"{}\n")?;
-    }
+    ensure_shared_connection(&state.key)?;
     let extension = chrome::extension_dir();
     println!("Preparing the Chrome connection. Enter your Mac administrator password if prompted.");
     util::checked_status(
@@ -456,8 +446,6 @@ fn authorize(state: &Progress, cli: &Path) -> Result<()> {
             .arg("--")
             .arg(cli)
             .arg("prepare-chrome")
-            .arg("--config")
-            .arg(&state.config)
             .arg("--output")
             .arg(&extension),
     )?;
@@ -474,7 +462,7 @@ fn authorize(state: &Progress, cli: &Path) -> Result<()> {
     let enrollment = (|| -> Result<()> {
         chrome::register(&id, Some(&launcher), None, &util::child()?, &extension)?;
         println!("Authorizing the vault. Enter its master password below.");
-        enroll(&state.vault, &state.config, &state.key, state.create, true)?;
+        enroll(&state.vault, &state.key, state.create, true)?;
         // A core update must verify every independent Keychain grant.
         let registry = vaults::Registry::load(&vaults::path()?)?;
         if state
@@ -485,7 +473,7 @@ fn authorize(state: &Progress, cli: &Path) -> Result<()> {
             for vault in registry.vaults {
                 if vault.path != state.vault {
                     println!("Verifying vault authorization: {}", vault.name);
-                    enroll(&vault.path, &state.config, &state.key, false, true)?;
+                    enroll(&vault.path, &state.key, false, true)?;
                 }
             }
         }
@@ -497,11 +485,7 @@ fn authorize(state: &Progress, cli: &Path) -> Result<()> {
     }
     println!("Checking the background service...");
     for _ in 0..60 {
-        if let Ok(reply) = crate::cli::request(
-            &PathBuf::from(format!("/tmp/kdbx-ai-{}/request.sock", util::uid())),
-            &serde_json::json!({"op":"status"}),
-            Duration::from_millis(500),
-        ) {
+        if let Some(reply) = crate::cli::service_status()? {
             let registry = vaults::Registry::load(&vaults::path()?)?;
             let id = &registry
                 .vaults
@@ -509,10 +493,11 @@ fn authorize(state: &Progress, cli: &Path) -> Result<()> {
                 .find(|v| v.path == state.vault)
                 .context("unknown_vault")?
                 .id;
-            if reply["vaults"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|v| v["id"] == *id && v["status"] == "ready")
-            }) {
+            if let Some(row) = reply["vaults"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|v| v["id"] == *id))
+            {
+                anyhow::ensure!(row["status"] == "ready", "agent_not_ready");
                 return Ok(());
             }
         }
@@ -591,7 +576,6 @@ mod tests {
         let progress = Progress {
             vault: dir.path().join("vault.kdbx"),
             create: true,
-            config: dir.path().join("sites.json"),
             key: dir.path().join("native-host.key"),
             enrolled_version: None,
         };

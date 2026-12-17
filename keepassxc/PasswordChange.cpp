@@ -12,7 +12,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
-#include <QLockFile>
+#include "VaultLock.h"
 #include <QSaveFile>
 #include <QTemporaryFile>
 #include <cstdio>
@@ -157,13 +157,10 @@ bool copyFile(QFile& source, QFile& destination) {
     return source.error() == QFile::NoError && destination.flush() && ::fsync(destination.handle()) == 0;
 }
 
-bool syncDirectory(const QString& path) {
-    const int fd = ::open(QFile::encodeName(QFileInfo(path).absolutePath()).constData(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    const bool synced = ::fsync(fd) == 0;
-    ::close(fd);
-    return synced;
 }
+
+bool promptVaultValue(const char* label, QString& result) {
+    return prompt(label, result);
 }
 
 QJsonObject createMasterVault(const QString& path, const CredentialWriter& saveCredential) {
@@ -180,9 +177,8 @@ QJsonObject createMasterVault(const QString& path, const CredentialWriter& saveC
         || ::stat(QFile::encodeName(parent).constData(), &directory) || !S_ISDIR(directory.st_mode)
         || directory.st_uid != getuid() || (directory.st_mode & 0022)) return failure("unsafe_vault");
     if (selected.exists()) return failure("vault_already_exists");
-    QLockFile lock(path + QStringLiteral(".kdbx-ai.lock"));
-    lock.setStaleLockTime(5 * 60 * 1000);
-    if (!lock.tryLock(0)) return failure("writer_lock_unavailable");
+    VaultLock lock(path);
+    if (!lock.acquired()) return failure("writer_lock_unavailable");
     Password next, confirmed;
     if (!prompt("New KDBX master password: ", next.text)
         || !prompt("Confirm new KDBX master password: ", confirmed.text)) return failure("vault_creation_cancelled");
@@ -203,7 +199,7 @@ QJsonObject createMasterVault(const QString& path, const CredentialWriter& saveC
     if (::link(QFile::encodeName(staged.fileName()).constData(), QFile::encodeName(path).constData()))
         return failure(errno == EEXIST ? "vault_already_exists" : "vault_save_failed");
     created = true;
-    if (!syncDirectory(path)) return failure("vault_sync_failed");
+    if (!syncVaultDirectory(path)) return failure("vault_sync_failed");
     if (saveCredential && !saveCredential(next.text)) return failure("credential_update_failed");
     return {{QStringLiteral("ok"), true}, {QStringLiteral("status"), QStringLiteral("vault_created")},
             {QStringLiteral("vault_created"), true}, {QStringLiteral("credential_updated"), bool(saveCredential)}};
@@ -224,9 +220,8 @@ QJsonObject changeMasterPassword(const QString& path, const CredentialWriter& sa
     QFile original(vault);
     struct stat info{};
     if (vault.isEmpty() || !openFile(original, &info)) return failure("unsafe_vault");
-    QLockFile lock(vault + QStringLiteral(".kdbx-ai.lock"));
-    lock.setStaleLockTime(5 * 60 * 1000);
-    if (!lock.tryLock(0)) return failure("writer_lock_unavailable");
+    VaultLock lock(vault);
+    if (!lock.acquired()) return failure("writer_lock_unavailable");
     const QByteArray before = digestFile(vault);
     if (before.size() != 32) return failure("vault_unreadable");
 
@@ -253,7 +248,7 @@ QJsonObject changeMasterPassword(const QString& path, const CredentialWriter& sa
     QTemporaryFile backup(vault + QStringLiteral(".before-passwd-XXXXXX.kdbx"));
     if (!backup.open() || !backup.setPermissions(QFile::ReadOwner | QFile::WriteOwner)
         || !original.seek(0) || !copyFile(original, backup)
-        || digestFile(backup.fileName()) != before || !syncDirectory(vault)) return failure("backup_failed");
+        || digestFile(backup.fileName()) != before || !syncVaultDirectory(vault)) return failure("backup_failed");
     backup.setAutoRemove(false);
     backupPath = backup.fileName();
 
@@ -276,7 +271,7 @@ QJsonObject changeMasterPassword(const QString& path, const CredentialWriter& sa
         return failure("vault_save_failed");
     staged.setAutoRemove(false);
     changed = true;
-    if (!syncDirectory(vault)) return failure("vault_sync_failed");
+    if (!syncVaultDirectory(vault)) return failure("vault_sync_failed");
     Database committed;
     if (digestFile(vault) != saved || !committed.open(vault, keyFor(next.text), &error))
         return failure("vault_verification_failed");
@@ -309,7 +304,7 @@ int runLinuxPasswordCommand(int argc, char** argv) {
                     && ::fsync(target.handle()) == 0 && target.commit();
                 QFile checked(master);
                 struct stat stored{};
-                ok = ok && syncDirectory(master) && openFile(checked, &stored)
+                ok = ok && syncVaultDirectory(master) && openFile(checked, &stored)
                     && stored.st_uid == 0 && (stored.st_mode & 0077) == 0;
                 QByteArray readback = ok ? checked.read(16385) : QByteArray();
                 ok = ok && checked.error() == QFile::NoError && readback == bytes;

@@ -1,5 +1,8 @@
 *.[kK][dD][bB][xX]
 *.kdbx-ai.lock
+.*.[kK][dD][bB][xX].lock
+.*.[kK][dD][bB][xX].backup-*
+*.[kK][dD][bB][xX].write-*
 .venv/
 __pycache__/
 *.egg-info/

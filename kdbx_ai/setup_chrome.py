@@ -8,7 +8,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .config import load_sites, origin
 from .protocol import Failure
 from . import __version__
 
@@ -29,21 +28,16 @@ def unpacked_extension_id(directory):
         str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
 
 
-def prepare(config, output, version=__version__):
-    sites = load_sites(config)
+def prepare(output, version=__version__):
     output.mkdir(parents=True, exist_ok=True)
-    permissions = set()
-    settings = {}
-    for key, site in sites.items():
-        scheme, host, port = origin(site.success_url)
-        permissions.add(f"{scheme}://{host}:{port}/*")
-        settings[key] = site.browser_config()
-    revision = version + "-" + hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
+    digest = hashlib.sha256()
+    for asset in ("extension.js", "chrome-guard.mjs", "chrome-login.mjs", "keepassxc-form.mjs"):
+        digest.update(Path(__file__).with_name(asset).read_bytes())
+    revision = version + "-" + digest.hexdigest()[:16]
     # Chrome keeps the first copy of a service worker script it registered, so a
     # rebuilt extension can keep running old code after the files change. A new
     # script URL per release forces Chrome to load the files on disk.
     assets = {
-        "sites": f"sites-{revision}.js",
         "guard": f"chrome-guard-{revision}.mjs",
         "login": f"chrome-login-{revision}.mjs",
         "form": f"keepassxc-form-{revision}.mjs",
@@ -55,12 +49,12 @@ def prepare(config, output, version=__version__):
         "version": version,
         "incognito": "not_allowed",
         "background": {"service_worker": assets["worker"], "type": "module"},
-        "permissions": ["nativeMessaging", "management", "storage", "scripting", "alarms", "debugger", "webRequest"],
-        "host_permissions": sorted(permissions),
+        "permissions": ["nativeMessaging", "management", "storage", "scripting", "alarms", "debugger", "webRequest", "contextMenus"],
+        "host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
         "action": {"default_title": "Connect KDBX AI"},
     }
-    files = {assets["sites"]: "export const sites = " + json.dumps(settings) + ";\n"}
-    imports = {"sites.js": assets["sites"], "chrome-guard.mjs": assets["guard"],
+    files = {}
+    imports = {"chrome-guard.mjs": assets["guard"],
                "chrome-login.mjs": assets["login"], "keepassxc-form.mjs": assets["form"]}
     for source in ("chrome-guard.mjs", "chrome-login.mjs", "keepassxc-form.mjs"):
         module = Path(__file__).with_name(source).read_text()

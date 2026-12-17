@@ -3,7 +3,7 @@
  *
  * This header is intentionally small: the parent owns unlocking, Keychain
  * access and build integration. The broker receives independent vault sessions
- * plus immutable configuration and pairing bytes.
+ * and a paired browser connection.
  */
 
 #ifndef KDBX_AI_MAC_BROKER_H
@@ -18,12 +18,9 @@ class VaultCollection;
 
 #if defined(Q_OS_MACOS)
 int runMacBroker(VaultCollection& vaults,
-                 const QByteArray& configBytes,
                  const QByteArray& pairKey,
                  const QString& expectedExtensionId,
                  const QString& logPath);
-
-bool validMacConfiguration(const QByteArray& configBytes);
 
 int runMacExtensionReload(const QString& pairKeyPath,
                           const QString& extensionId,

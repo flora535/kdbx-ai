@@ -64,6 +64,14 @@ class SiteFixture:
                 self.end_headers()
 
             def do_GET(self):
+                if self.path in ("/create-account", "/change-password"):
+                    account = ('<input name="user" autocomplete="username">' if self.path == "/create-account"
+                               else '<input type="password" name="old" autocomplete="current-password">')
+                    self.page('<form method="post">' + account
+                              + '<input type="password" name="new" autocomplete="new-password">'
+                              + '<input type="password" name="repeat" autocomplete="new-password">'
+                              + '<button type="submit">Save</button></form>')
+                    return
                 if self.path == "/login":
                     if fixture.split:
                         blocked = '<input required name="required">' if fixture.failure == "username_submit" else ""
@@ -157,6 +165,16 @@ class SiteFixture:
             def do_POST(self):
                 fixture.posts.append(self.path)
                 data = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode(), keep_blank_values=True)
+                if self.path in ("/create-account", "/change-password"):
+                    if (not data.get("new") or len(data["new"][0]) < 20 or data.get("repeat") != data["new"]
+                            or (self.path == "/change-password" and data.get("old") != [fixture.password])
+                            or (self.path == "/create-account" and data.get("user") != ["generated-user"])):
+                        self.send_error(403)
+                        return
+                    fixture.password = data["new"][0]
+                    fixture.sign_ins += 1
+                    self.redirect("/dashboard", f"{fixture.cookie}={fixture.session}; Path=/; HttpOnly; SameSite=Lax")
+                    return
                 if self.path == "/email-check" and fixture.failure == "email":
                     if data.get("email_code") != ["193524"]:
                         self.send_error(403)
@@ -625,7 +643,7 @@ def main():
             db.save()
             settings = work / "sites.local.json"
             settings.write_text(json.dumps(config))
-            prepare(settings, work / "chrome-extension")
+            prepare(work / "chrome-extension")
             manifest_path = work / "chrome-extension/manifest.json"
             manifest = json.loads(manifest_path.read_text())
             manifest["permissions"].append("sessions")

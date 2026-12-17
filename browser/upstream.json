@@ -1,0 +1,19 @@
+{
+  "repository": "keepassxreboot/keepassxc-browser",
+  "ref": "8b0b2c4347126f4983f59ea7dd6ca2a2a667cf48",
+  "version": "1.10.4.1",
+  "blobs": {
+    "common/sites.js": "770411b6afcd4c32be08028cfed12ac48ab05250",
+    "common/global.js": "c445509c5bd1b7a33e116fd14a5340da40191898",
+    "content/fields.js": "1766a7999b59924787fae6cfab576b0dbd73bf77",
+    "content/form.js": "f224f38b504dae22d28bfb43a1e2b49146e89267",
+    "content/ui.js": "fbec8c622f1560030952ce45c7d1cca44a691eb7",
+    "content/totp-field.js": "def11f692460f864e336cef23e1fd52150aa3c84",
+    "content/observer-helper.js": "641bfcd965a45021955a9726b56335b6671099c2",
+    "content/fill.js": "5f2f0ea1823b30a8514c93650f3a1c8c83c9e666",
+    "content/keepassxc-browser.js": "77a3ccbe438b2728a1805ad1f0f880e0369133f0",
+    "content/custom-fields-banner.js": "fe72a5db7dc78fbe74ad69f9cd253de57b200fb9",
+    "content/pwgen.js": "8d04cf99d2fc3d6e5646a2e4baaab66b4432f08f",
+    "content/banner.js": "fa228a84dfe032d0986656aa0fc35c3ec314a4cf"
+  }
+}

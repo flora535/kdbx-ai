@@ -142,6 +142,8 @@ list(TRANSFORM KDBX_AI_UPSTREAM_SOURCES PREPEND "${KEEPASSXC_SRC}/")
 
 add_library(kdbx_ai_core STATIC ${KDBX_AI_UPSTREAM_SOURCES} ${hardware_stub})
 
+include(Wordlist.cmake)
+
 target_include_directories(kdbx_ai_core PUBLIC
         "${KEEPASSXC_SRC}"
         "${CMAKE_CURRENT_BINARY_DIR}"
@@ -177,7 +179,7 @@ endif()
 
 add_executable(kdbx-ai-child
         main.cpp
-        ChildSession.cpp
+        ChildSession.cpp VaultManagement.cpp
         VaultCollection.cpp
         ChildSession.h
         PasswordChange.cpp
@@ -189,22 +191,30 @@ file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/core-version.txt" KDBX_AI_CORE_VERSION
 target_compile_definitions(kdbx-ai-child PRIVATE KDBX_AI_VERSION="${KDBX_AI_CORE_VERSION}")
 
 if(APPLE AND NOT KDBX_AI_TEST_UNLOCK)
-    target_sources(kdbx-ai-child PRIVATE MacKeychain.cpp MacKeychain.h MacBroker.cpp MacBroker.h)
+    enable_language(OBJCXX)
+    set_target_properties(kdbx-ai-child PROPERTIES OBJCXX_STANDARD ${CMAKE_CXX_STANDARD})
+    target_sources(kdbx-ai-child PRIVATE MacKeychain.cpp MacGrantStore.cpp MacKeychain.h MacBroker.cpp MacBroker.h MacVaultEvents.mm)
+    target_compile_definitions(kdbx-ai-child PRIVATE KDA_MAC_VAULT_EVENTS)
+    target_link_libraries(kdbx-ai-child PRIVATE "-framework AppKit")
 endif()
 
 if(KDBX_AI_TEST_UNLOCK)
-    add_executable(kdbx-ai-vault-collection-test tests/vault_collection.cpp VaultCollection.cpp ChildSession.cpp UnlockFd.cpp)
+    add_executable(kdbx-ai-vault-collection-test tests/vault_collection.cpp VaultCollection.cpp ChildSession.cpp VaultManagement.cpp UnlockFd.cpp)
     target_include_directories(kdbx-ai-vault-collection-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(kdbx-ai-vault-collection-test PRIVATE kdbx_ai_core)
     add_executable(kdbx-ai-password-test tests/password_test.cpp PasswordChange.cpp)
     target_include_directories(kdbx-ai-password-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(kdbx-ai-password-test PRIVATE kdbx_ai_core)
-    if(APPLE)
-        add_executable(kdbx-ai-keychain-test tests/keychain_test.cpp MacKeychain.cpp MacBroker.cpp
-                ChildSession.cpp VaultCollection.cpp UnlockFd.cpp PasswordChange.cpp)
+    # A disposable file still shares securityd with the host login session.
+    if(APPLE AND "$ENV{GITHUB_ACTIONS}" STREQUAL "true"
+             AND "$ENV{RUNNER_ENVIRONMENT}" STREQUAL "github-hosted")
+        add_executable(kdbx-ai-keychain-test tests/keychain_test.cpp MacKeychain.cpp MacGrantStore.cpp MacBroker.cpp
+                ChildSession.cpp VaultManagement.cpp VaultCollection.cpp UnlockFd.cpp PasswordChange.cpp)
         target_include_directories(kdbx-ai-keychain-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_link_libraries(kdbx-ai-keychain-test PRIVATE kdbx_ai_core)
-        add_executable(kdbx-ai-mac-broker-test tests/mac_broker.cpp ChildSession.cpp VaultCollection.cpp UnlockFd.cpp MacBroker.cpp)
+    endif()
+    if(APPLE)
+        add_executable(kdbx-ai-mac-broker-test tests/mac_broker.cpp ChildSession.cpp VaultManagement.cpp VaultCollection.cpp UnlockFd.cpp MacBroker.cpp)
         target_include_directories(kdbx-ai-mac-broker-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_link_libraries(kdbx-ai-mac-broker-test PRIVATE kdbx_ai_core)
     endif()

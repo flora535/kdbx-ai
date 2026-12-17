@@ -13,7 +13,7 @@ QJsonObject failure(const char* code) {
 }
 }
 
-VaultCollection::VaultCollection(const QJsonArray& records, Factory factory) {
+VaultCollection::VaultCollection(const QJsonArray& records, Factory factory) : m_factory(std::move(factory)) {
     QSet<QString> ids, paths;
     static const QRegularExpression pattern(QStringLiteral("\\A[a-f0-9]{32}\\z"));
     if (records.isEmpty() || records.size() > 64) { m_valid = false; return; }
@@ -32,12 +32,39 @@ VaultCollection::VaultCollection(const QJsonArray& records, Factory factory) {
             m_valid = false; m_slots.clear(); return;
         }
         ids.insert(id); paths.insert(identity);
-        m_slots.push_back({id, name, path, {}, std::make_unique<ChildSession>(path, factory(path, id)), false});
+        m_slots.push_back({id, name, path, {}, nullptr, false});
     }
 }
 
-void VaultCollection::open(Slot& slot) {
+void VaultCollection::release(Slot& slot) {
+    slot.child.reset();
+    slot.error.clear();
+    slot.attempted = false;
+    m_epoch = QUuid::createUuid().toString();
+}
+
+void VaultCollection::releaseAll() {
+    for (auto& slot : m_slots) if (slot.attempted) release(slot);
+}
+
+void VaultCollection::expireIdle(Clock::time_point now) {
+    for (auto& slot : m_slots)
+        if (slot.attempted && now - slot.lastUse >= std::chrono::minutes(5)) release(slot);
+}
+
+void VaultCollection::beginRequest() {
+    // A previous failure is not a permanent denial. Retry only on a new request.
+    for (auto& slot : m_slots) if (!slot.error.isEmpty() || (slot.child && !slot.child->available())) {
+        slot.child.reset();
+        slot.error.clear();
+        slot.attempted = false;
+    }
+}
+
+void VaultCollection::open(Slot& slot, bool touch) {
+    if (touch || !slot.attempted) slot.lastUse = Clock::now();
     if (slot.attempted) return;
+    slot.child = std::make_unique<ChildSession>(slot.path, m_factory(slot.path, slot.id));
     slot.attempted = true;
     bool exit = false;
     const auto reply = slot.child->handle({{QStringLiteral("op"), QStringLiteral("unlock")}}, &exit);
@@ -58,7 +85,7 @@ QJsonObject VaultCollection::status() {
     QJsonArray vaults;
     int ready = 0;
     for (auto& slot : m_slots) {
-        open(slot);
+        open(slot, false);
         ready += slot.error.isEmpty();
         QJsonObject row{{QStringLiteral("id"), slot.id}, {QStringLiteral("name"), slot.name},
             {QStringLiteral("status"), slot.error.isEmpty() ? QStringLiteral("ready") : QStringLiteral("unavailable")}};
@@ -136,4 +163,22 @@ QJsonObject VaultCollection::entries(const QString& query, int offset, const QSt
         {QStringLiteral("entries"), rows}, {QStringLiteral("snapshot"), token}, {QStringLiteral("partial"), !unavailable.isEmpty()},
         {QStringLiteral("unavailable_vaults"), unavailable},
         {QStringLiteral("next_offset"), more ? QJsonValue(offset + rows.size()) : QJsonValue(QJsonValue::Null)}};
+}
+
+QJsonObject VaultCollection::manage(const QString& id, const QJsonObject& args) {
+    if (!m_valid) return failure("invalid_vault_registry");
+    for (auto& slot : m_slots) if (slot.id == id) {
+        if (args.value("action") == "close" && args.size() == 1) {
+            release(slot);
+            return {{"ok",true}, {"vault_id",id}, {"status","closed"}};
+        }
+        open(slot);
+        if (!slot.error.isEmpty()) return failure("vault_unavailable");
+        bool exit = false;
+        auto result = slot.child->handle({{"op","manage"}, {"args", args}}, &exit);
+        if (args.contains("request_id")) m_epoch = QUuid::createUuid().toString();
+        result.insert("vault_id", id);
+        return result;
+    }
+    return failure("unknown_vault");
 }

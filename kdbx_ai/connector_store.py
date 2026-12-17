@@ -134,15 +134,18 @@ def _metadata(path):
 def _lock(database):
     try:
         descriptor = os.open(database.with_name("." + database.name + ".lock"),
-                             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except OSError:
         _fail("lock_unavailable")
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022:
             _fail("unsafe_lock")
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.geteuid() == 0:
+                owner = database.stat(follow_symlinks=False)
+                os.fchown(descriptor, owner.st_uid, owner.st_gid)
         except BlockingIOError:
             _fail("connector_busy")
         except OSError:
@@ -246,6 +249,10 @@ def _replace(database, info, expected, guard, database_object):
     stage = Path(name)
     try:
         _save(database_object, stage)
+        verified = _open(stage, database_object.password)
+        if len(verified.entries) != len(database_object.entries):
+            _fail("vault_verification_failed")
+        staged_digest = _digest(stage)
         descriptor = os.open(stage, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
@@ -261,6 +268,8 @@ def _replace(database, info, expected, guard, database_object):
             _fail("config_changed")
         os.replace(stage, database)
         _fsync_dir(database.parent, "save_failed")
+        if _digest(database) != staged_digest:
+            _fail("commit_uncertain")
     except Failure:
         raise
     except OSError:
@@ -327,7 +336,9 @@ def update(config_path, vault_id, transform):
         expected = _digest(database)
         database_object = _open(database, _read_master(path, config))
         entry = _entry(database_object, selected)
-        entry.password = _dump(transform(_payload(entry)))
+        replacement = _dump(transform(_payload(entry)))
+        entry.save_history()
+        entry.password = replacement
         entry.url = ""
         _replace(database, database_info, expected, _unchanged(path, raw), database_object)
         return selected

@@ -25,7 +25,7 @@
 #include "format/KeePass2Writer.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
-#include "streams/HashingStream.h"
+
 
 #ifdef KDBX_AI_ENABLE_TEST_UNLOCK
 #include "TestUnlockHook.h"
@@ -39,9 +39,10 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLockFile>
+#include "VaultLock.h"
 #include <QRegularExpression>
-#include <QSaveFile>
+#include <QSet>
+#include <QTemporaryFile>
 #include <QTimer>
 #include <QUrl>
 
@@ -224,10 +225,12 @@ QJsonObject ChildSession::handle(const QJsonObject& request, bool* shouldExit)
 
     const QString op = opValue.toString();
     if (m_database && (op == QStringLiteral("entries") || op == QStringLiteral("login")
-                       || op == QStringLiteral("connector_config"))) {
+                       || op == QStringLiteral("connector_config") || op == QStringLiteral("totp"))) {
         QString error;
         if (!refresh(&error)) return errorObject(error);
     }
+    if (op == "manage" && request.size() == 2 && request.value("args").isObject())
+        return manage(request.value("args").toObject());
     if (op == QStringLiteral("unlock")) {
         return unlock(request);
     }
@@ -317,6 +320,11 @@ QJsonObject ChildSession::unlock(const QJsonObject& request)
 
 #ifdef KDBX_AI_ENABLE_TEST_UNLOCK
     QString testPassword;
+    if (m_credentialSource) {
+        QString reason;
+        if (!m_credentialSource(&password, &reason)) return errorObject(reason);
+        havePassword = true;
+    }
     const auto testMode = TestUnlockHook::modeFor(request, &testPassword);
     if (testMode == TestUnlockHook::Mode::Invalid) {
         wipeQString(&testPassword);
@@ -409,7 +417,7 @@ bool ChildSession::refresh(QString* error)
     auto updated = QSharedPointer<Database>::create();
     QString openError;
     QByteArray after;
-    // Reuse the in-memory derived key so a running broker survives Keychain locking.
+    // Reuse the derived key only within the lifetime of this open session.
     if (!updated->open(m_vaultPath, m_database->key(), &openError) || !fileDigest(&after) || before != after) {
         *error = QStringLiteral("database file changed on disk");
         return false;
@@ -445,6 +453,7 @@ QJsonObject ChildSession::entries(const QJsonObject& request)
         }
         const auto path = groupPath(group);
         for (const auto* entry : group->entries()) {
+            if (hasUnsettledOperation(entry)) continue;
             const auto title = visibleTitle(entry);
             const auto domain = entryHostname(entry);
             const auto searchable = title + QLatin1Char(' ') + domain + QLatin1Char(' ') + path.join(QLatin1Char(' '));
@@ -500,13 +509,44 @@ QJsonObject ChildSession::login(const QJsonObject& request)
         return errorObject(error);
     }
 
-    // Reuse upstream placeholder/reference resolution.  This is the same path
-    // used by KeePassXC's CLI and GUI for protected attributes.
+    // A credential reference may only select the same field of a live entry
+    // in this vault. Never expand arbitrary placeholders or custom attributes.
+    auto resolve = [&](bool password, QString* result) {
+        static const QRegularExpression reference(
+            "\\A\\{REF:([PU])@I:([0-9A-F]{32})\\}\\z", QRegularExpression::CaseInsensitiveOption);
+        QSet<QUuid> visited;
+        auto* source = entry;
+        while (source && visited.size() < 10 && !visited.contains(source->uuid())) {
+            if (hasUnsettledOperation(source) || source->isExpired()
+                || !source->group()->resolveSearchingEnabled()) return false;
+            visited.insert(source->uuid());
+            const auto value = password ? source->password() : source->username();
+            const auto match = reference.match(value);
+            if (!match.hasMatch()) {
+                if (value.contains("{REF:", Qt::CaseInsensitive) || value.contains("{S:", Qt::CaseInsensitive))
+                    return false;
+                *result = value;
+                return true;
+            }
+            if (match.captured(1).toUpper() != (password ? "P" : "U")) return false;
+            source = findUniqueEntry(Tools::hexToUuid(match.captured(2)), &error);
+        }
+        return false;
+    };
+    QString username, password;
+    if (!resolve(false, &username) || !resolve(true, &password)) return errorObject("entry_unavailable");
     QJsonObject response = okObject();
-    response.insert(QStringLiteral("username"), entry->resolveMultiplePlaceholders(entry->username()));
-    response.insert(QStringLiteral("password"), entry->resolveMultiplePlaceholders(entry->password()));
+    response.insert(QStringLiteral("username"), username);
+    response.insert(QStringLiteral("password"), password);
     response.insert(QStringLiteral("has_otp"), entry->hasTotp());
     response.insert(QStringLiteral("domain"), entryHostname(entry).toLower());
+#ifdef Q_OS_MACOS
+    if (!entryHostname(entry).isEmpty()) {
+        const QUrl url(entry->url(), QUrl::StrictMode);
+        response.insert("origin", url.adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment
+            | QUrl::RemoveUserInfo).toString(QUrl::FullyEncoded));
+    }
+#endif
     return response;
 }
 
@@ -518,7 +558,7 @@ QJsonObject ChildSession::connectorConfig(const QJsonObject& request)
     if (!parseEntryId(request, &uuid, &error)) return errorObject(error);
     Entry* entry = findUniqueEntry(uuid, &error);
     if (!entry) return errorObject(error);
-    if (!entry->url().isEmpty()) return errorObject(QStringLiteral("invalid connector credential"));
+    if (entry->isExpired() || hasUnsettledOperation(entry) || !entry->url().isEmpty()) return errorObject(QStringLiteral("invalid connector credential"));
     // Connector JSON is literal; KDBX placeholder expansion would corrupt tokens or policy.
     QByteArray payload = entry->password().toUtf8();
     if (payload.size() > 48 * 1024) {
@@ -548,6 +588,7 @@ QJsonObject ChildSession::totp(const QJsonObject& request)
         return errorObject(error);
     }
 
+    if (entry->isExpired() || !entry->group()->resolveSearchingEnabled()) return errorObject("otp unavailable");
     const auto settings = entry->totpSettings();
     if (!settings) {
         return errorObject(QStringLiteral("otp unavailable"));
@@ -742,9 +783,8 @@ bool ChildSession::saveWithGuards(QString* error)
 
     // Serialize kdbx-ai writers.  The lock lives next to the vault so the
     // kernel lock is shared by every child working on this vault.
-    QLockFile writeLock(m_vaultPath + QStringLiteral(".kdbx-ai.lock"));
-    writeLock.setStaleLockTime(5 * 60 * 1000);
-    if (!writeLock.tryLock(0)) {
+    VaultLock writeLock(m_vaultPath);
+    if (!writeLock.acquired()) {
         *error = QStringLiteral("writer lock unavailable");
         return false;
     }
@@ -759,31 +799,67 @@ bool ChildSession::saveWithGuards(QString* error)
         return false;
     }
 
-    QSaveFile destination(m_vaultPath);
-    HashingStream encryptedOutput(&destination, QCryptographicHash::Sha256, 0);
+    if (!backupEncrypted(error)) return false;
+    QTemporaryFile staged(m_vaultPath + ".write-XXXXXX");
     KeePass2Writer writer;
-    if (!destination.open(QIODevice::WriteOnly) || !encryptedOutput.open(QIODevice::WriteOnly)
-        || !writer.writeDatabase(&encryptedOutput, m_database.data()) || writer.hasError()) {
+    if (!staged.open() || !writer.writeDatabase(&staged, m_database.data()) || writer.hasError()
+        || !staged.flush() || ::fsync(staged.handle()) || !staged.seek(0)) {
         *error = QStringLiteral("save failed");
         return false;
     }
-    const QByteArray savedDigest = encryptedOutput.hashingResult();
-    if (savedDigest.size() != 32) {
-        *error = QStringLiteral("save failed");
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    Database verified;
+    QString reason;
+    if (!hash.addData(&staged) || !verified.open(staged.fileName(), m_database->key(), &reason)) {
+        *error = QStringLiteral("vault_verification_failed");
         return false;
     }
-    destination.setFileTime(QFileInfo(m_vaultPath).birthTime(), QFile::FileBirthTime);
-    // Check again after encrypting, and remember the bytes we committed.
+    const QByteArray savedDigest = hash.result();
     if (!fileDigest(&currentDigest) || currentDigest != m_fileDigest) {
         *error = QStringLiteral("database file changed on disk");
         return false;
     }
-    if (!destination.commit()) {
+    if (!::geteuid()) {
+        struct stat owner{};
+        if (::lstat(QFile::encodeName(m_vaultPath).constData(), &owner) || !S_ISREG(owner.st_mode)
+            || ::fchown(staged.handle(), owner.st_uid, owner.st_gid) || ::fsync(staged.handle())) {
+            *error = "save failed";
+            return false;
+        }
+    }
+    if (::rename(QFile::encodeName(staged.fileName()).constData(), QFile::encodeName(m_vaultPath).constData())) {
         *error = QStringLiteral("save failed");
+        return false;
+    }
+    staged.setAutoRemove(false);
+    if (!syncVaultDirectory(m_vaultPath) || !fileDigest(&currentDigest) || currentDigest != savedDigest) {
+        *error = QStringLiteral("commit_uncertain");
         return false;
     }
     m_fileDigest = savedDigest;
     m_database->markAsClean();
+    return true;
+}
+
+bool ChildSession::backupEncrypted(QString* error)
+{
+    *error = QStringLiteral("backup_failed");
+    QFile source(m_vaultPath);
+    struct stat info{};
+    if (!source.open(QIODevice::ReadOnly) || ::fstat(source.handle(), &info) || !S_ISREG(info.st_mode)
+        || info.st_nlink != 1 || (::geteuid() && info.st_uid != ::geteuid()) || (info.st_mode & 0022)) return false;
+    QTemporaryFile backup(m_vaultPath + ".before-write-XXXXXX.kdbx");
+    if (!backup.open()) return false;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    while (!source.atEnd()) {
+        const auto bytes = source.read(65536);
+        if (bytes.isEmpty() || backup.write(bytes) != bytes.size()) return false;
+        hash.addData(bytes);
+    }
+    if (hash.result() != m_fileDigest || !backup.flush() || ::fsync(backup.handle())
+        || !syncVaultDirectory(m_vaultPath)) return false;
+    backup.setAutoRemove(false);
+    error->clear();
     return true;
 }
 

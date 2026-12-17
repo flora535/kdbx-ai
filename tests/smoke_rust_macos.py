@@ -181,7 +181,7 @@ def record(package, output, update_archive=None, update_release=None, existing_v
                 until("Setup paused"); until("demo$ ")
                 command("kda vaults"); until('needs_authorization'); until("demo$ ")
                 child = runtime / "libexec/kdbx-ai-vault"
-                check = subprocess.run([str(child), "--mac-check", str(second_vault), str(support / "sites.json"),
+                check = subprocess.run([str(child), "--mac-check", str(second_vault),
                     str(support / "native-host.key"), json.loads((support / "vaults.json").read_text())["vaults"][1]["id"]], stdout=subprocess.DEVNULL)
                 assert check.returncode != 0, "One vault grant must not authorize another vault"
                 command("kda"); until("Resume setup"); key(b"\r")
@@ -272,7 +272,7 @@ def record(package, output, update_archive=None, update_release=None, existing_v
                     assert updated_native_hash != native_hash and original_signer[1] != signer[1]
                 # Do not let a live agent or a cached master password mask a failed upgrade.
                 for path, vault_id in zip([existing_vault, second_vault], vault_ids):
-                    subprocess.run([child, "--mac-check", path, support / "sites.json",
+                    subprocess.run([child, "--mac-check", path,
                                     support / "native-host.key", vault_id], check=True, timeout=20)
                 command("launchctl kickstart -k gui/$(id -u)/com.kdbx-ai.agent")
                 until("demo$ "); pause(3)

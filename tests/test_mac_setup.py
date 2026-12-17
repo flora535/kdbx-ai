@@ -109,7 +109,7 @@ class SetupTests(unittest.TestCase):
         self.folder.mkdir()
         self.config.write_text("{}")
         extension = self.root / "extension"
-        prepare(self.config, extension, version="0.3.6")
+        prepare(extension, version="0.3.6")
         before = {p.name: p.read_bytes() for p in extension.iterdir()}
         replace = os.replace
         def fail_worker(source, target):
@@ -118,7 +118,7 @@ class SetupTests(unittest.TestCase):
             replace(source, target)
         with patch("kdbx_ai.setup_chrome.os.replace", side_effect=fail_worker), \
                 self.assertRaises(OSError):
-            prepare(self.config, extension, version="0.3.7")
+            prepare(extension, version="0.3.7")
         for name, contents in before.items():
             self.assertEqual((extension / name).read_bytes(), contents)
 
@@ -174,17 +174,19 @@ class SetupTests(unittest.TestCase):
         enroll.assert_called_once_with(vault, self.config, self.child, self.key, create=False, reuse=True)
         self.assertEqual(vault.read_bytes(), b"created")
 
-    def test_empty_config_grants_no_sites_and_extension_is_readable_with_private_umask(self):
+    def test_extension_has_no_sites_and_is_readable_with_private_umask(self):
         self.folder.mkdir()
         self.config.write_text("{}")
         self.assertEqual(load_sites(self.config), {})
         previous = os.umask(0o077)
         try:
             extension = self.root / "extension"
-            prepare(self.config, extension)
+            prepare(extension)
         finally:
             os.umask(previous)
-        self.assertEqual(json.loads((extension / "manifest.json").read_text())["host_permissions"], [])
+        self.assertEqual(json.loads((extension / "manifest.json").read_text())["host_permissions"],
+                         ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"])
+        self.assertFalse(list(extension.glob("sites-*.js")))
         self.assertEqual(extension.stat().st_mode & 0o777, 0o755)
         self.assertTrue(all(p.stat().st_mode & 0o777 == 0o644 for p in extension.iterdir()))
         self.assertRegex(unpacked_extension_id(extension), r"^[a-p]{32}$")

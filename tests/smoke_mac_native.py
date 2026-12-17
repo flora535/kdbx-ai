@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from pykeepass import create_database
+from pykeepass import PyKeePass, create_database
 from playwright.sync_api import sync_playwright
 
 from kdbx_ai.broker import call
@@ -25,7 +25,7 @@ from smoke import SiteFixture, expect, test_worker
 
 
 def browser_call(context, request):
-    if request.get("op") in ("login", "register"):
+    if request.get("op") in ("login", "register", "change"):
         request.setdefault("vault_id", "a" * 32)
     # Socket reads must not block Playwright's dispatcher while Chrome navigates.
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -33,18 +33,18 @@ def browser_call(context, request):
         while not pending.done():
             context.pages[0].wait_for_timeout(50)
         result = pending.result()
-        if request.get("op") in ("login", "register"):
+        if request.get("op") in ("login", "register", "change"):
             if result.get("ok") or "vault_id" in result:
                 expect(result.pop("vault_id") == request["vault_id"], "login remains bound to selected vault")
                 expect(result.pop("entry_id") == request["entry_id"], "login remains bound to selected entry")
         return result
 
 
-def start_broker(child, vault, config, key, extension_id, master):
+def start_broker(child, vault, key, extension_id, master):
     descriptor, writer = os.pipe()
     try:
         os.write(writer, master.encode())
-        return subprocess.Popen([str(child), str(vault), str(config), str(key), extension_id],
+        return subprocess.Popen([str(child), str(vault), str(key), extension_id],
             pass_fds=(descriptor,), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**os.environ, "KDBX_AI_UNLOCK_FD": str(descriptor)})
     finally:
@@ -90,45 +90,23 @@ def exercise(child, work):
     master = secrets.token_urlsafe(32)
     vault = work / "fixture.kdbx"
     database = create_database(vault, password=master)
-    configuration = {site.key: site.config(database) for site in sites}
-    configuration[sites[2].key]["steps"][0]["javascript"] = True
-    configuration[sites[2].key]["mode"] = "register"
-    configuration[sites[2].key]["steps"][0]["fixed_fields"] = [{"selector": "#name", "value": "Synthetic Company"}]
-    ids = {site.key: database.find_entries(title=site.key, first=True).uuid.hex for site in sites}
-    configuration[sites[0].key]["entry_ids"] = [{"vault_id": "a" * 32, "entry_id": ids[sites[0].key]}]
-    configuration[sites[2].key]["entry_ids"] = [{"vault_id": "a" * 32, "entry_id": ids[sites[2].key]}]
+    ids = {}
+    for site in sites:
+        site.config(database)
+        entry = database.find_entries(title=site.key, first=True)
+        entry.url = site.url + "/login"
+        ids[site.key] = entry.uuid.hex
     database.save()
     before = vault.read_bytes()
-    config = work / "sites.json"
-    config.write_text(json.dumps(configuration))
     extension = work / "extension"
-    prepare(config, extension)
-    # Test-only diagnostics contain synthetic page metadata, never field values.
-    script = extension / json.loads((extension / "manifest.json").read_text())["background"]["service_worker"]
-    script.write_text(script.read_text().replace(
-        'if (current.url !== step.url || current.status !== "complete") return false;',
-        'globalThis.__syntheticProbe={url:current.url,pendingUrl:current.pendingUrl,status:current.status,discarded:current.discarded,frozen:current.frozen,autoDiscardable:current.autoDiscardable,expected:step.url}; if (current.url !== step.url || current.status !== "complete") return false;').replace(
-        'if (probe?.result !== true || !probe.documentId) return false;',
-        'globalThis.__syntheticProbe.probe=probe; if (probe?.result !== true || !probe.documentId) { console.warn("synthetic probe", JSON.stringify(probe)); return false; }').replace(
-        'if (errors.has(error?.message)) throw error;',
-        'globalThis.__syntheticError={name:error?.name,message:error?.message}; if (errors.has(error?.message)) throw error;'))
-    form = next(extension.glob("keepassxc-form-*.mjs"))
-    form.write_text(form.read_text().replace(
-        'if (matches.length !== 1) return false;',
-        '''if (matches.length !== 1) {
-          console.warn("synthetic form", JSON.stringify({url:location.href, step,
-            forms:Array.from(document.forms).map(form=>({action:form.action, method:form.method,
-              fields:Array.from(form.elements).map(field=>({name:field.name,type:field.type,
-                rects:field.getClientRects().length,visibility:getComputedStyle(field).visibility}))}))}));
-          return false;
-        }'''))
+    prepare(extension)
     extension_id = hashlib.sha256(os.fsencode(extension)).hexdigest()[:32].translate(
         str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
     profile = work / "chrome-profile"
     launcher = work / "native-host"
     register(extension_id, launcher, profile, child=child, extension_dir=extension)
     key = launcher.with_suffix(".key")
-    process = start_broker(child, vault, config, key, extension_id, master)
+    process = start_broker(child, vault, key, extension_id, master)
     observations = []
     try:
         deadline = time.monotonic() + 20
@@ -165,23 +143,40 @@ def exercise(child, work):
                 cdp = context.browser.new_browser_cdp_session() if context.browser else context.new_cdp_session(context.pages[0])
                 loaded = cdp.send("Extensions.loadUnpacked", {"path": str(extension)})
                 expect(loaded["id"] == extension_id, "synthetic extension ID")
+                def select_page(site, *, public_fields=True):
+                    page = context.new_page()
+                    page.goto(site.url + "/login")
+                    if public_fields and site.registration:
+                        page.locator("#name").fill("Synthetic Company")
+                    tab_id = test_worker(context, extension_id).evaluate(
+                        "async url => (await chrome.tabs.query({active:true})).find(tab => tab.url === url).id",
+                        page.url)
+                    return page, tab_id
+
+                def submit(site, tab_id, handoff="none", entry=None):
+                    request = {"op": "register" if site.registration else "login", "tab_id": tab_id,
+                               "entry_id": ids[site.key] if entry is None else entry, "handoff": handoff,
+                               "show_login": False, "keep_timeout_page": False}
+                    result = browser_call(context, request)
+                    if result.get("ok"):
+                        expect(result.get("tab_id") == tab_id, "same tab returned")
+                    return result
+
+                def standalone(site):
+                    page, tab_id = select_page(site)
+                    result = submit(site, tab_id)
+                    expect(result == {"ok": True, "status": "submitted", "tab_id": tab_id},
+                           "native submit: " + str(result.get("error", "unexpected result")))
+                    page.wait_for_url(site.url + "/dashboard", timeout=15000)
+                    observations.append(json.dumps(result).encode())
+                    return page
+
                 for site in sites:
                     metadata = browser_call(context, {"op": "entries", "query": site.key + " Work", "offset": 0})
                     observations.append(json.dumps(metadata).encode())
                     expect(len(metadata["entries"]) == 1, "native metadata query")
-                    with context.expect_page(timeout=15000) as opened:
-                        result = browser_call(context, {"op": "register" if site.registration else "login",
-                                                       "site": site.key, "entry_id": ids[site.key]})
-                        if not result.get("ok"):
-                            for worker in context.service_workers:
-                                print("Synthetic extension diagnostic:", worker.evaluate(
-                                    "({probe:globalThis.__syntheticProbe,error:globalThis.__syntheticError})"), flush=True)
-                        expect(result == {"ok": True, "status": "signed_in", "url": site.url + "/dashboard"},
-                               "native login: " + str(result.get("error", "unexpected result")))
+                    page = standalone(site)
                     expect(site.sign_ins == 1, "one login POST sequence")
-                    observations.append(json.dumps(result).encode())
-                    page = opened.value
-                    page.wait_for_url(site.url + "/dashboard", timeout=15000)
                     output = Path("logs")
                     output.mkdir(exist_ok=True)
                     page.screenshot(path=str(output / f"native-{site.key}-signed-in.png"))
@@ -189,15 +184,8 @@ def exercise(child, work):
                 expect(reloaded.get("ok") is True and reloaded.get("version") == __version__,
                        "native extension reload: " + str(reloaded.get("error", "unexpected result")))
                 observations.append(json.dumps(reloaded).encode())
-                result = browser_call(context, {"op": "login", "site": sites[0].key, "entry_id": ids[sites[0].key]})
-                if not result.get("ok"):
-                    worker = test_worker(context, extension_id)
-                    print("Synthetic reload diagnostic:", worker.evaluate(
-                        "({probe:globalThis.__syntheticProbe,error:globalThis.__syntheticError})"), flush=True)
-                expect(result.get("status") == "signed_in" and sites[0].sign_ins == 2,
-                       "native login after extension reload: "
-                       + str(result.get("error", result.get("status")))
-                       + f"; synthetic sign-ins={sites[0].sign_ins}")
+                standalone(sites[0])
+                expect(sites[0].sign_ins == 2, "native login after extension reload")
                 expect(vault.read_bytes() == before, "login leaves the vault unchanged")
                 changed = database.find_entries(title=sites[1].key, first=True)
                 changed.url = sites[0].url + "/login"
@@ -205,10 +193,11 @@ def exercise(child, work):
                 database.save()
                 before = vault.read_bytes()
                 posts = len(sites[1].posts)
-                denied = browser_call(context, {"op": "login", "site": sites[1].key, "entry_id": ids[sites[1].key]})
+                _, wrong_tab = select_page(sites[1])
+                denied = submit(sites[1], wrong_tab)
                 expect(denied == {"ok": False, "error": "entry_not_authorized"}, "authorization follows the refreshed credential snapshot")
                 expect(len(sites[1].posts) == posts, "changed credentials were never submitted")
-                denied = browser_call(context, {"op": "login", "site": sites[1].key, "entry_id": ids[sites[0].key]})
+                denied = submit(sites[1], wrong_tab, entry=ids[sites[0].key])
                 expect(denied == {"ok": False, "error": "entry_not_authorized"}, "cross-site account denied")
                 for operation in ("create", "create-entry", "write_url", "write-url", "totp", "export", "connector_config"):
                     result = browser_call(context, {"op": operation})
@@ -218,48 +207,42 @@ def exercise(child, work):
                 shutil.copyfile(child, next_child)
                 next_child.chmod(0o755)
                 register(extension_id, launcher, profile, child=next_child, extension_dir=extension)
-                expect(browser_call(context, {"op": "finish"}).get("status") == "closed", "stop the previous native runtime")
-                expect(process.wait(timeout=5) == 0, "previous native runtime shutdown")
-                observations.extend(process.communicate(timeout=5))
-                process = start_broker(next_child, vault, config, key, extension_id, master)
-                expect(bool(select.select([process.stdout], [], [], 20)[0]), "updated native runtime startup")
-                expect(process.stdout.readline() == b"KDBX task ready.\n", "updated native runtime unlock")
-                result = browser_call(context, {"op": "login", "site": sites[0].key, "entry_id": ids[sites[0].key]})
-                if not result.get("ok"):
-                    print("Synthetic runtime diagnostic:", test_worker(context, extension_id).evaluate(
-                        "({probe:globalThis.__syntheticProbe,error:globalThis.__syntheticError})"), flush=True)
-                expect(result.get("status") == "signed_in" and sites[0].sign_ins == 3,
-                       "Chrome reconnects to the updated native executable: " + str(result.get("error", "unexpected result")))
-                observations.append(json.dumps(result).encode())
+
+                def restart_broker():
+                    nonlocal process
+                    expect(browser_call(context, {"op": "finish"}).get("status") == "closed", "stop native runtime")
+                    expect(process.wait(timeout=5) == 0, "native runtime shutdown")
+                    observations.extend(process.communicate(timeout=5))
+                    process = start_broker(next_child, vault, key, extension_id, master)
+                    expect(bool(select.select([process.stdout], [], [], 20)[0]), "native runtime startup")
+                    expect(process.stdout.readline() == b"KDBX task ready.\n", "native runtime unlock")
+
+                restart_broker()
+                standalone(sites[0])
+                expect(sites[0].sign_ins == 3, "Chrome reconnects to the updated native executable")
                 observer = work / "observer"
                 shutil.copytree(Path(__file__).parent / "fixtures/codex-observer", observer)
                 expect(cdp.send("Extensions.loadUnpacked", {"path": str(observer)})["id"] == CODEX_EXTENSION,
                        "isolated observer fixture ID")
                 posts = len(sites[0].posts)
-                denied = browser_call(context, {"op": "login", "site": sites[0].key, "entry_id": ids[sites[0].key]})
+                handed, selected = select_page(sites[0])
+                denied = submit(sites[0], selected)
                 expect(denied == {"ok": False, "error": "agent_extension_enabled"}, "known observer blocks default login")
                 expect(len(sites[0].posts) == posts, "observer refusal precedes submission")
-                with context.expect_page(timeout=15000) as handed:
-                    result = browser_call(context, {"op": "login", "site": sites[0].key,
-                                   "entry_id": ids[sites[0].key], "handoff": "codex"})
-                    expect(result.get("status") == "signed_in" and isinstance(result.get("tab_id"), int),
-                           "native Codex handoff: " + str(result.get("error", "unexpected result")))
-                handed.value.wait_for_url(sites[0].url + "/dashboard", timeout=15000)
+                result = submit(sites[0], selected, "codex")
+                expect(result.get("status") == "agent_ready", "native Codex handoff: " + str(result))
+                handed.wait_for_url(sites[0].url + "/dashboard", timeout=15000)
                 worker = test_worker(context, extension_id)
                 expect(worker.evaluate("async id => (await chrome.management.get(id)).enabled", CODEX_EXTENSION),
                        "observer restored after sealed handoff")
                 observations.append(json.dumps(result).encode())
-                javascript_handoff = context.new_page()
-                login_url = configuration[sites[2].key]["steps"][0]["url"]
-                javascript_handoff.goto(login_url)
-                existing_id = test_worker(context, extension_id).evaluate(
-                    "async url => (await chrome.tabs.query({})).find(tab => tab.url === url).id", login_url)
+                javascript_handoff, existing_id = select_page(sites[2])
+                login_url = javascript_handoff.url
                 navigations = []
                 javascript_handoff.on("framenavigated", lambda frame: navigations.append(frame.url)
                                       if frame == javascript_handoff.main_frame else None)
-                result = browser_call(context, {"op": "register", "site": sites[2].key,
-                               "entry_id": ids[sites[2].key], "handoff": "codex"})
-                expect(result.get("status") == "signed_in" and result.get("tab_id") == existing_id,
+                result = submit(sites[2], existing_id, "codex")
+                expect(result.get("status") == "agent_ready" and result.get("tab_id") == existing_id,
                        "JavaScript form preserves existing document and sealed SPA handoff: "
                        + str(result.get("error", "unexpected result")))
                 javascript_handoff.wait_for_url(sites[2].url + "/dashboard", timeout=15000)
@@ -269,11 +252,9 @@ def exercise(child, work):
                     "observer restored after JavaScript form handoff")
                 observations.append(json.dumps(result).encode())
                 sites[2].failure = "captcha"
-                captcha = context.new_page()
-                captcha.goto(login_url)
+                captcha, captcha_tab = select_page(sites[2], public_fields=False)
                 posts = len(sites[2].posts)
-                result = browser_call(context, {"op": "register", "site": sites[2].key,
-                                               "entry_id": ids[sites[2].key], "handoff": "codex"})
+                result = submit(sites[2], captcha_tab, "codex")
                 expect(result.get("status") == "verification_required" and result.get("credentials_entered") is False,
                        "public CAPTCHA handoff before credentials: " + str(result.get("error", result)))
                 expect(result["verification"]["captcha_click_allowed"] is True
@@ -283,33 +264,89 @@ def exercise(child, work):
                 expect(test_worker(context, extension_id).evaluate(
                     "async id => (await chrome.management.get(id)).enabled", CODEX_EXTENSION),
                     "observer restored on the empty CAPTCHA page")
+                captcha.locator("#name").fill("Synthetic Company")
                 captcha.locator('button[type=submit]').evaluate("button => button.disabled = false")
-                result = browser_call(context, {"op": "register", "site": sites[2].key,
-                                               "entry_id": ids[sites[2].key], "handoff": "codex"})
-                expect(result.get("status") == "signed_in", "registration resumes on verified page: "
+                result = submit(sites[2], captcha_tab, "codex")
+                expect(result.get("status") == "agent_ready", "registration resumes on verified page: "
                        + str(result.get("error", result)))
                 captcha.wait_for_url(sites[2].url + '/dashboard', timeout=15000)
                 observations.append(json.dumps(result).encode())
                 sites[0].failure = "captcha_native"
-                result = browser_call(context, {"op": "login", "site": sites[0].key,
-                                               "entry_id": ids[sites[0].key], "handoff": "codex"})
+                native_captcha, native_tab = select_page(sites[0])
+                result = submit(sites[0], native_tab, "codex")
                 expect(result.get("status") == "verification_required", "native POST CAPTCHA handoff")
-                native_tab = result["tab_id"]
-                native_captcha = next(page for page in context.pages if page.url == configuration[sites[0].key]["steps"][0]["url"])
                 native_captcha.locator('button[type=submit]').evaluate("button => button.disabled = false")
-                result = browser_call(context, {"op": "login", "site": sites[0].key,
-                                               "entry_id": ids[sites[0].key], "handoff": "codex"})
-                expect(result.get("status") == "signed_in" and result.get("tab_id") == native_tab,
+                result = submit(sites[0], native_tab, "codex")
+                expect(result.get("status") == "agent_ready" and result.get("tab_id") == native_tab,
                        "native POST consumes verification on the same tab: " + str(result))
                 sites[0].failure = None
                 sites[2].failure = "form_validation"
+                _, validation_tab = select_page(sites[2])
                 posts = len(sites[2].posts)
-                result = browser_call(context, {"op": "register", "site": sites[2].key,
-                                               "entry_id": ids[sites[2].key], "handoff": "codex"})
+                result = submit(sites[2], validation_tab, "codex")
                 expect(result == {"ok": False, "error": "login_handoff_signin_field",
                                   "site_reason": "form_validation_failed"}, "safe frontend failure diagnosis: " + str(result))
                 expect(len(sites[2].posts) == posts, "client validation failure never makes an auth POST")
                 observations.append(json.dumps(result).encode())
+                expect(vault.read_bytes() == before, "ordinary logins leave the vault unchanged")
+                def manage(action, **args):
+                    result = browser_call(context, {"op": "manage", "vault_id": "a" * 32,
+                                                    "args": {"action": action, **args}})
+                    observations.append(json.dumps(result).encode())
+                    expect(result.get("ok") and result.get("vault_id") == "a" * 32, "management scope " + action)
+                    return result
+
+                site = sites[0]
+                new_id = None
+                candidates = []
+                for mode, path in (("register", "/create-account"), ("change", "/change-password")):
+                    original = site.password if mode == "change" else ""
+                    posts = site.posts.count(path)
+                    info = manage("info")
+                    fields = (dict(group=info["root"], title="Generated", username="generated-user", url=site.url)
+                              if mode == "register" else dict(id=new_id))
+                    job = secrets.token_hex(16)
+                    prepared = manage("prepare-" + mode, request_id=job, version=info["version"], **fields)
+                    new_id = prepared["id"]
+                    expect(prepared["operation"]["state"] == "prepared", "encrypted candidate saved")
+                    staged = PyKeePass(vault, password=master).find_entries(title="Generated", first=True)
+                    candidate = staged.get_custom_property("KDA.Candidate")
+                    expect(candidate and candidate != original and staged.is_custom_property_protected("KDA.Candidate"),
+                           "protected candidate on disk before submission")
+                    candidates.append(candidate)
+                    page = context.new_page()
+                    page.goto(site.url + path)
+                    tab = test_worker(context, extension_id).evaluate(
+                        "async url => (await chrome.tabs.query({active:true})).find(tab => tab.url === url).id", page.url)
+                    submitted = browser_call(context, {"op": mode, "entry_id": new_id, "operation": job,
+                        "vault_id": "a" * 32, "show_login": False, "keep_timeout_page": False,
+                        "handoff": "codex", "tab_id": tab})
+                    observations.append(json.dumps(submitted).encode())
+                    expect(submitted.get("status") == "agent_ready" and submitted.get("state") == "pending",
+                           "handoff precedes confirmation")
+                    page.wait_for_url(site.url + "/dashboard", timeout=15000)
+                    if mode == "change":
+                        # The site accepted the new password, but no local confirmation ran yet.
+                        restart_broker()
+                    check = manage("operation", operation=job)
+                    expect(check["operation"]["state"] == "pending", "business result still unknown")
+                    pending = PyKeePass(vault, password=master).find_entries(title="Generated", first=True)
+                    expect((pending.password or "") == original and pending.is_custom_property_protected("KDA.Candidate")
+                           and pending.get_custom_property("KDA.Candidate") == candidate == site.password,
+                           "unconfirmed submission preserves the original and the exact submitted candidate")
+                    commit = dict(operation=job, request_id=secrets.token_hex(16), version=check["version"])
+                    manage("confirm", **commit)
+                    expect(manage("confirm", **commit).get("replayed"), "idempotent confirmation")
+                    saved = PyKeePass(vault, password=master).find_entries(title="Generated", first=True)
+                    expect(site.posts.count(path) == posts + 1, "replaying confirmation never resubmits the form")
+                    expect(saved.password == candidate and "KDA.Candidate" not in saved.custom_properties,
+                           "confirmation promoted the candidate")
+                    if mode == "change":
+                        expect(len(saved.history) == 1 and saved.history[0].password == original
+                               and "KDA.Candidate" not in saved.history[0].custom_properties
+                               and saved.is_custom_property_protected("KDA.Previous")
+                               and saved.get_custom_property("KDA.Previous") == original,
+                               "one history item and one protected recovery value after repeated confirmation")
                 expect(browser_call(context, {"op": "finish"}) == {"ok": True, "status": "closed"}, "native broker finish")
                 expect(process.wait(timeout=5) == 0, "native broker shutdown")
             finally:
@@ -318,10 +355,9 @@ def exercise(child, work):
                 context.close()
         output, diagnostics = process.communicate(timeout=5)
         visible = b"".join(observations) + output + diagnostics
-        for secret in [master, *(secret for site in sites for secret in (site.username, site.password, site.seed))]:
+        for secret in [master, *candidates, *(secret for site in sites for secret in (site.username, site.password, site.seed))]:
             expect(secret.encode() not in visible, "credential escaped native broker")
-        expect(vault.read_bytes() == before, "synthetic vault unchanged")
-        print("Verified native Chrome pairing, metadata, native and JavaScript forms, TOTP, extension reload, runtime replacement, Codex and SPA handoff, refreshed authorization and read-only access.")
+        print("Verified native Chrome pairing, metadata, native and JavaScript forms, TOTP, extension reload, runtime replacement, Codex and SPA handoff, refreshed authorization and generated registration plus password change.")
     finally:
         if process.poll() is None:
             process.terminate()

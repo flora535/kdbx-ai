@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -22,14 +24,18 @@ def fixture():
 class UpstreamTests(unittest.TestCase):
     def test_stable_update_changes_only_version_fields(self):
         files = fixture()
-        changed = up.candidate_files(files, *up.BOOTSTRAP[1:])
+        changed = up.candidate_files(files, "2.8.0", up.REVIEWED_2_8_0_SHA256)
         self.assertEqual(set(changed), set(files))
         self.assertIn('name = "other"\nversion = "0.5.1"', changed["Cargo.lock"])
         self.assertEqual(changed["keepassxc/core-version.txt"], "0.5.2\n")
         self.assertEqual(up.candidate_files(changed, "2.8.1", "2" * 64)["keepassxc/core-version.txt"], "0.5.3\n")
-        for invalid in ["2.8.0-beta1", "../main", "2.7.12", "2.7.11", "2.9.0", "2.8.0"]:
+        for invalid in ["2.8.0-beta1", "../main", "2.7.12", "2.7.11"]:
             with self.assertRaises(ValueError):
                 up.candidate_files(files, invalid, "2" * 64)
+        with self.assertRaisesRegex(ValueError, "unexpected_source_digest"):
+            up.candidate_files(files, "2.8.0", "2" * 64)
+        with self.assertRaisesRegex(ValueError, "invalid_source_digest"):
+            up.candidate_files(files, "3.0.0", "broken")
 
     def test_real_repository_versions_are_a_valid_discovery_input(self):
         root = Path(__file__).resolve().parents[1]
@@ -38,14 +44,28 @@ class UpstreamTests(unittest.TestCase):
         changed = up.candidate_files(files, f"{major}.{minor}.{patch_number + 1}", "2" * 64)
         self.assertIn('name = "kda"', changed["Cargo.lock"])
 
-    def test_no_automatic_minor_upgrade_or_prerelease(self):
-        self.assertEqual(up.discover("2.7.12", True), up.BOOTSTRAP[1:])
-        with patch.object(subprocess, "check_output") as api:
-            for prerelease, tag in [(True, "2.7.13"), (False, "2.8.0")]:
-                api.return_value = json.dumps(dict(draft=False, prerelease=prerelease, tag_name=tag))
+    def test_latest_stable_release_across_patch_minor_and_major_versions(self):
+        archive = b"synthetic archive"
+        digest = hashlib.sha256(archive).hexdigest()
+        for tag in ("2.7.13", "2.8.0", "2.10.0", "3.0.0"):
+            with self.subTest(tag=tag), patch.object(subprocess, "check_output") as api, \
+                    patch.object(up.urllib.request, "urlopen", return_value=io.BytesIO(archive)) as download:
+                api.return_value = json.dumps(dict(draft=False, prerelease=False, tag_name=tag))
+                self.assertEqual(up.discover("2.7.12"), (tag, digest))
+                download.assert_called_once_with(f"https://codeload.github.com/{up.UPSTREAM}/tar.gz/refs/tags/{tag}",
+                                                 timeout=120)
+
+    def test_no_download_for_draft_prerelease_invalid_or_older_tag(self):
+        with patch.object(subprocess, "check_output") as api, patch.object(up.urllib.request, "urlopen") as download:
+            for draft, prerelease, tag in [(True, False, "3.0.0"), (False, True, "2.7.13"),
+                                           (False, False, "3.0.0-beta1"), (False, False, "../main")]:
+                api.return_value = json.dumps(dict(draft=draft, prerelease=prerelease, tag_name=tag))
                 with self.assertRaises(ValueError):
-                    up.discover("2.7.12", False)
-            self.assertIsNone(up.discover("2.8.0", False))
+                    up.discover("2.7.12")
+            api.return_value = json.dumps(dict(draft=False, prerelease=False, tag_name="2.9.0"))
+            self.assertIsNone(up.discover("2.9.0"))
+            self.assertIsNone(up.discover("2.10.0"))
+            download.assert_not_called()
 
 
 class ReceiptTests(unittest.TestCase):
@@ -71,7 +91,7 @@ class ReceiptTests(unittest.TestCase):
         return up.git(self.repo, *args).strip()
 
     def generate(self):
-        return up.candidate(self.repo, self.base, *up.BOOTSTRAP[1:], "123", "1", "1767225600")
+        return up.candidate(self.repo, self.base, "3.0.0", "2" * 64, "123", "1", "1767225600")
 
     def verify(self):
         responses = {"actions/runs/123/attempts/1": self.run,

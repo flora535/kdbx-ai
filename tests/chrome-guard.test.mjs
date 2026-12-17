@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { guard, rebindChrome } from "../kdbx_ai/chrome-guard.mjs";
+import { guard as makeGuard, rebindChrome } from "../kdbx_ai/chrome-guard.mjs";
+
+const target = { tab_id: 17, origin: "https://fixture.invalid" };
+function guard(...args) {
+  const gate = makeGuard(...args);
+  return { ...gate, run: (open, fill, options) => gate.run(open, fill, { firstStep: target, ...options }) };
+}
 
 function fixture(initialEnabled = true) {
   const events = [];
   let enabled = initialEnabled;
   let state = {};
-  const tabs = new Set();
-  const tabOptions = [];
+  const tabs = new Set([17]);
   let canClose = true;
   const api = {
     management: {
@@ -15,7 +20,19 @@ function fixture(initialEnabled = true) {
       async setEnabled(_, next) { enabled = next; events.push(next ? "enable" : "disable"); },
     },
     tabs: {
-      async create(options) { tabOptions.push(options); tabs.add(17); events.push("open"); return { id: 17 }; },
+      async get(id) {
+        assert.equal(enabled, false);
+        assert.equal(id, 17);
+        events.push("select");
+        return { id, url: target.origin + "/login", status: "complete", windowId: 77 };
+      },
+      async update(id, { active }) {
+        assert.equal(enabled, false);
+        assert.equal(id, 17);
+        assert.equal(active, true);
+        events.push("activate");
+        return { id, active };
+      },
       async remove(id) {
         if (!canClose || !tabs.delete(id)) throw Error("close failed");
         events.push("close");
@@ -28,7 +45,7 @@ function fixture(initialEnabled = true) {
       async remove() { state = {}; },
     } },
   };
-  return { api, events, tabOptions, blocked() { canClose = false; }, unblock() { canClose = true; } };
+  return { api, events, blocked() { canClose = false; }, unblock() { canClose = true; } };
 }
 
 test("Codex resumes on the original tab only after it is sealed", async () => {
@@ -43,14 +60,14 @@ test("Codex resumes on the original tab only after it is sealed", async () => {
     },
   );
   assert.deepEqual(out, { id: 17, status: "agent_ready" });
-  assert.deepEqual(f.events, ["disable", "open", "navigate", "fill and seal", "enable"]);
+  assert.deepEqual(f.events, ["disable", "select", "navigate", "fill and seal", "enable"]);
 });
 
 test("an empty CAPTCHA page can return before any credentials are entered", async () => {
   const f = fixture();
   const result = await guard(f.api).run(async () => {}, async () => "verification_required");
   assert.deepEqual(result, { id: 17, status: "verification_required" });
-  assert.deepEqual(f.events, ["disable", "open", "enable"]);
+  assert.deepEqual(f.events, ["disable", "select", "enable"]);
 });
 
 test("a password document can never be returned as public CAPTCHA verification", async () => {
@@ -59,7 +76,7 @@ test("a password document can never be returned as public CAPTCHA verification",
   await assert.rejects(g.run(async () => {}, async (_, __, noteDocument) => {
     await noteDocument("password-document"); return "verification_required";
   }), /login_handoff_unverified/);
-  assert.deepEqual(f.events, ["disable", "open", "sanitize", "close", "enable"]);
+  assert.deepEqual(f.events, ["disable", "select", "sanitize", "close", "enable"]);
 });
 
 test("a private tab is sanitized before a failed login can restore Codex", async () => {
@@ -75,60 +92,44 @@ test("a private tab is sanitized before a failed login can restore Codex", async
     await noteFilledDocument("login-page");
     throw Error("fill failure");
   }), /login_privacy_cleanup_failed/);
-  assert.deepEqual(f.events, ["disable", "open"]);
+  assert.deepEqual(f.events, ["disable", "select"]);
   canClear = true;
   await g.recover();
-  assert.deepEqual(f.events, ["disable", "open", "sanitize", "close", "enable"]);
+  assert.deepEqual(f.events, ["disable", "select", "sanitize", "close", "enable"]);
 });
 
 test("adopting a verified page happens privately and failure still sanitizes it", async () => {
   const f = fixture();
-  await f.api.tabs.create({});
-  f.events.length = 0;
-  const step = { url: "https://fixture.invalid/login", javascript: true, fields: { password: "#pass" } };
-  f.api.tabs.query = async () => [{ id: 17, windowId: 9, url: step.url, status: "complete" }];
-  f.api.scripting = { async executeScript() {
-    assert.equal((await f.api.management.get()).enabled, false);
-    f.events.push("private probe"); return [{ result: "empty" }];
-  } };
   const g = guard(f.api, undefined, async () => { f.events.push("sanitize"); return true; });
   await assert.rejects(g.run(async (_, reused) => {
     assert.equal(reused, true); f.events.push("reuse");
   }, async (_, assertDisabled, noteDocument) => {
     await assertDisabled(); await noteDocument("existing-document"); throw Error("submit failed");
-  }, { firstStep: step }), /submit failed/);
-  assert.deepEqual(f.events, ["disable", "private probe", "reuse", "sanitize", "close", "enable"]);
+  }, { firstStep: target }), /submit failed/);
+  assert.deepEqual(f.events, ["disable", "select", "reuse", "sanitize", "close", "enable"]);
 });
 
 test("a reused verification page survives a failure before credentials are entered", async () => {
   const f = fixture();
-  const step = { url: "https://fixture.invalid/login", javascript: true, fields: { password: "#pass" } };
-  f.api.tabs.query = async () => [{ id: 42, windowId: 9, url: step.url, status: "complete" }];
-  f.api.scripting = { async executeScript() { return [{ result: "empty" }]; } };
   f.api.windows = { async update() { return { focused: false }; } };
-  await assert.rejects(guard(f.api).run(assert.fail, assert.fail, { firstStep: step, showLogin: true }),
+  await assert.rejects(guard(f.api).run(assert.fail, assert.fail, { firstStep: target, showLogin: true }),
                        /login_window_focus_failed/);
-  assert.deepEqual(f.events, ["disable", "enable"]);
+  assert.deepEqual(f.events, ["disable", "select", "enable"]);
 });
 
 test("restore waits until failed login's tab can be closed", async () => {
   const f = fixture();
-  await assert.rejects(guard(f.api).run(async () => {}, async () => { f.blocked(); throw Error("fill failure"); }),
+  await assert.rejects(guard(f.api, undefined, async () => true).run(async () => {}, async (_, __, note) => { await note("private"); f.blocked(); throw Error("fill failure"); }),
                        /login_tab_not_closed/);
-  assert.deepEqual(f.events, ["disable", "open"]);
+  assert.deepEqual(f.events, ["disable", "select"]);
   f.unblock();
-  await guard(f.api).recover();
-  assert.deepEqual(f.events, ["disable", "open", "close", "enable"]);
+  await guard(f.api, undefined, async () => true).recover();
+  assert.deepEqual(f.events, ["disable", "select", "close", "enable"]);
 });
 
 test("visible login focuses an existing window while Codex is disconnected", async () => {
   const f = fixture();
   f.api.windows = {
-    async getLastFocused(query) {
-      assert.deepEqual(query, { windowTypes: ["normal"] });
-      f.events.push("get current window");
-      return { id: 77, incognito: false };
-    },
     async update(id, changes) {
       assert.equal(id, 77);
       assert.deepEqual(changes, { focused: true });
@@ -141,8 +142,7 @@ test("visible login focuses an existing window while Codex is disconnected", asy
     async (_, assertDisabled) => { await assertDisabled(); f.events.push("fill"); return "signed_in"; },
     { showLogin: true },
   );
-  assert.deepEqual(f.tabOptions, [{ url: "about:blank", active: true, windowId: 77 }]);
-  assert.deepEqual(f.events, ["disable", "get current window", "open", "focus", "navigate", "fill", "enable"]);
+  assert.deepEqual(f.events, ["disable", "select", "focus", "activate", "navigate", "fill", "enable"]);
 });
 
 test("a timed-out page stays private until its original tab can be sealed", async () => {
@@ -155,7 +155,7 @@ test("a timed-out page stays private until its original tab can be sealed", asyn
   }, { inspectSite: "example" }),
                        error);
   assert.equal(error.inspectionOpen, true);
-  assert.deepEqual(f.events, ["disable", "open"]);
+  assert.deepEqual(f.events, ["disable", "select"]);
   assert.equal(await g.prepareReload(), false);
   assert.equal(await g.recover({ changedTabId: 18, resume: () => assert.fail() }), false);
   assert.equal(await g.recover({ closedTabId: 17, resume: () => assert.fail() }), false);
@@ -171,7 +171,7 @@ test("a timed-out page stays private until its original tab can be sealed", asyn
       return "agent_ready";
     },
   }), true);
-  assert.deepEqual(f.events, ["disable", "open", "seal original tab", "enable"]);
+  assert.deepEqual(f.events, ["disable", "select", "seal original tab", "enable"]);
   await g.prepareReload();
 });
 
