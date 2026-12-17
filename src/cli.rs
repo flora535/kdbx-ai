@@ -402,10 +402,10 @@ fn dispatch(operation: Option<Operation>, socket: Option<PathBuf>) -> Result<Opt
             if cfg!(target_os = "macos") {
                 let registry = vaults::Registry::load(&vaults::path()?)?;
                 let status = request(&socket, &json!({"op":"status"}), timeout).ok();
-                if let Some(reply) = &status {
-                    if reply["ok"] == false {
-                        return Ok(Some(reply.clone()));
-                    }
+                if let Some(reply) = &status
+                    && reply["ok"] == false
+                {
+                    return Ok(Some(reply.clone()));
                 }
                 let rows: Vec<_> = registry
                     .vaults
