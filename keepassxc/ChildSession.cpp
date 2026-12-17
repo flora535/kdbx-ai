@@ -856,7 +856,9 @@ bool ChildSession::backupEncrypted(QString* error)
         if (bytes.isEmpty() || backup.write(bytes) != bytes.size()) return false;
         hash.addData(bytes);
     }
-    if (hash.result() != m_fileDigest || !backup.flush() || ::fsync(backup.handle())
+    // On Linux QTemporaryFile may remain anonymous until fileName() links it.
+    if (hash.result() != m_fileDigest || !backup.flush() || backup.fileName().isEmpty()
+        || ::fstat(backup.handle(), &info) || info.st_nlink != 1 || ::fsync(backup.handle())
         || !syncVaultDirectory(m_vaultPath)) return false;
     backup.setAutoRemove(false);
     error->clear();

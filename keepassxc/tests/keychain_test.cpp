@@ -42,8 +42,12 @@ int main(int argc, char** argv) {
     QJsonObject reply{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("fixture_failed")},
                       {QStringLiteral("status_code"), int(status)}};
     if (status == errSecSuccess) {
-        if (operation == QLatin1String("seed") || operation == QLatin1String("reauthorize")) {
-            const bool saved = storeMacPassword(account, policy, QStringLiteral("synthetic-old-鍵"), keychain);
+        if (operation == QLatin1String("seed") || operation == QLatin1String("reauthorize")
+            || operation == QLatin1String("change-scope") || operation == QLatin1String("unrelated")) {
+            const bool unrelated = operation == QLatin1String("unrelated");
+            const auto scope = operation == QLatin1String("change-scope") || unrelated ? QByteArray(64, 'b') : policy;
+            const auto secret = unrelated ? QStringLiteral("unrelated") : QStringLiteral("synthetic-old-鍵");
+            const bool saved = storeMacPassword(account, scope, secret, keychain);
             reply = {{QStringLiteral("ok"), saved}};
         } else if (operation == QLatin1String("delete")) {
             reply = {{QStringLiteral("ok"), SecKeychainDelete(keychain) == errSecSuccess}};

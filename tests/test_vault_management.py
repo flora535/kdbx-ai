@@ -77,6 +77,15 @@ class VaultManagement(unittest.TestCase):
         self.assertEqual(len(copies), 1)
         self.assertEqual(hashlib.sha256(copies[0].read_bytes()).hexdigest(), args["version"])
 
+    def test_explicit_backup_survives_file_and_session_close(self):
+        before = self.file.read_bytes()
+        self.assertEqual(self.write("backup")["status"], "backed_up")
+        self.child.close()
+        backup, = self.file.parent.glob("*.before-write-*.kdbx")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(backup.read_bytes(), before)
+        self.assertEqual(self.file.read_bytes(), before)
+
     def test_edit_restore_and_no_owner_actions_over_json(self):
         self.write("edit", id=self.entry, title="Updated", tags="one;two")
         self.assertEqual(self.request("show", id=self.entry)["entry"]["title"], "Updated")

@@ -355,7 +355,7 @@ class AutomaticPushTests(unittest.TestCase):
         self.git('--git-dir=' + str(self.remote), 'update-ref', '-d', tag)
         self.assert_stopped(self.run_git('push'), current)
 
-    def test_cloud_release_must_be_approved_and_pins_cannot_move(self):
+    def test_cloud_release_must_be_signed_tested_and_published_and_pins_cannot_move(self):
         publisher = publication.Publisher(self.repo, self.control)
         publisher.target = f'https://github.com/{publication.REPOSITORY}.git'
         sha = self.tip()
@@ -367,12 +367,13 @@ class AutomaticPushTests(unittest.TestCase):
                 body=f'[Release checks](https://github.com/{publication.REPOSITORY}/{endpoint})'),
             endpoint: dict(head_sha=sha, head_branch='main', event='workflow_dispatch',
                            path='.github/workflows/cloud-release.yml', conclusion='success'),
-            endpoint + '/jobs': {'jobs': [dict(name='Approve v0.5.1 for production', conclusion='skipped')]},
+            endpoint + '/jobs': {'jobs': [dict(name=name, conclusion='success')
+                                          for name in ('Sign v0.5.1 for production', 'signed-accept', 'publish')]},
         }
         with patch.object(publisher, 'lookup', side_effect=responses.__getitem__):
-            with self.assertRaises(publication.Stopped):
-                publisher.verify_tags(refs)
-            responses[endpoint + '/jobs']['jobs'][0]['conclusion'] = 'success'
+            for job in responses[endpoint + '/jobs']['jobs']:
+                with patch.dict(job, conclusion='skipped'), self.assertRaises(publication.Stopped):
+                    publisher.verify_tags(refs)
             with patch.dict(responses[endpoint], head_sha='f' * 40), self.assertRaises(publication.Stopped):
                 publisher.verify_tags(refs)
             publisher.verify_tags(refs, dry_run=True)

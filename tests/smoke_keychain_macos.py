@@ -61,6 +61,7 @@ def stability():
         else:
             state = "no restart or new report observed"
         phases.append((name, state, previous, current, len(after - reports)))
+        print(f"{name} — {state}, new reports {len(after - reports)}", flush=True)
         previous = current
         if state.startswith("restart"):
             raise AssertionError("securityd restart or crash observed during " + name)
@@ -126,6 +127,14 @@ def exercise(child, work, checkpoint):
         checkpoint("repeated unlock")
         for _ in range(3):
             run("reauthorize")
+        checkpoint("unchanged authorization")
+        run("unrelated", ok=False)
+        assert len(run("check")["entries"]) == 1
+        run("change-scope")
+        assert run("check", ok=False)["error"] == "keychain credential invalid"
+        assert len(run("wrong-scope")["entries"]) == 1
+        run("reauthorize")
+        assert len(run("check")["entries"]) == 1
         checkpoint("same signer grant refresh")
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(run, ["check", "reauthorize", "check", "check"]))
@@ -184,6 +193,7 @@ return e==errSecInteractionNotAllowed||e==errSecAuthFailed||e==errSecUserCancele
         assert denied.returncode == 0, "another executable read the Keychain item"
         assert run("lock-running", ok=False)["error"] == "keychain_locked"
         assert run("check", ok=False)["error"] == "keychain_locked"
+        run("reauthorize", ok=False)
         run("unlock")
         assert len(run("check")["entries"]) == 1
         checkpoint("lock and unlock")

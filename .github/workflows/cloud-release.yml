@@ -1,15 +1,17 @@
 name: Cloud release
-run-name: ${{ inputs.publish && 'Request release approval' || 'Rehearse release' }} · ${{ github.ref_name }}
+run-name: ${{ inputs.publish && 'Publish release' || 'Rehearse release' }} · ${{ github.ref_name }}
 on:
   workflow_dispatch:
     inputs:
       publish:
         type: boolean
-        description: Request production approval after checks pass
+        description: Sign and publish after all release checks pass
         default: false
 
 permissions:
   contents: read
+env:
+  KDA_PUBLISH: ${{ inputs.publish }}
 concurrency:
   group: cloud-release
   cancel-in-progress: false
@@ -139,8 +141,10 @@ jobs:
         run: python3 scripts/cloud_release.py review
 
   sign:
-    name: Approve ${{ needs.plan.outputs.tag }} for production
-    if: success() && inputs.publish && github.ref == 'refs/heads/main'
+    name: Sign ${{ needs.plan.outputs.tag }} for production
+    if: >-
+      success() && inputs.publish && github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     needs: [plan, review]
     runs-on: macos-15
     environment: production
@@ -161,7 +165,7 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
-      - name: Sign only the approved candidate
+      - name: Sign only the verified candidate
         id: sign
         env:
           GH_TOKEN: ${{ github.token }}
@@ -193,7 +197,7 @@ jobs:
         with:
           name: signed-macos-arm64
           path: dist
-      - name: Match the signed archive to the approval run
+      - name: Match the signed archive to the signing job
         env:
           EXPECTED_ASSETS: ${{ needs.sign.outputs.assets }}
         run: |
@@ -224,7 +228,7 @@ jobs:
         with:
           name: release-linux-x86_64-ubuntu24.04
           path: dist
-      - name: Recheck owner approval and publish only the verified signed bytes
+      - name: Recheck the release request and publish only the verified signed bytes
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_ASSETS: ${{ needs.sign.outputs.assets }}

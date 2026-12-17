@@ -1,4 +1,4 @@
-"""Check cloud-built release artifacts and publish only the exact approved set."""
+"""Check cloud-built release artifacts and publish only the exact verified set."""
 import io
 import json
 import os
@@ -89,6 +89,10 @@ def api(path):
 def guard(commit):
     require(os.environ["GITHUB_REPOSITORY"] == REPOSITORY and os.environ["GITHUB_REF"] == "refs/heads/main"
             and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "main_dispatch_only")
+    if os.environ.get("KDA_PUBLISH") == "true":
+        owner = REPOSITORY.split("/")[0]
+        require(os.environ.get("GITHUB_ACTOR") == owner and os.environ.get("GITHUB_TRIGGERING_ACTOR") == owner,
+                "owner_dispatch_required")
     require(api("commits/main")["sha"] == commit, "public_main_advanced")
     previous = api("releases/latest")
     require(not previous["draft"] and not previous["prerelease"]
@@ -100,16 +104,12 @@ def guard(commit):
 
 def authorize(commit, assets):
     require(os.environ["EXPECTED_ASSETS"] == json.dumps(assets, sort_keys=True), "changed_after_acceptance")
+    require(os.environ.get("KDA_PUBLISH") == "true", "publish_not_requested")
     require(guard(commit) == os.environ["BASELINE"], "baseline_changed")
-    run = str(int(os.environ["GITHUB_RUN_ID"]))
-    reviews = api(f"actions/runs/{run}/approvals")
-    require(any(review["state"].lower() == "approved" and review["user"]["login"] == REPOSITORY.split("/")[0]
-                and any(env["name"] == "production" for env in review["environments"]) for review in reviews),
-            "owner_approval_required")
-    return run
+    return str(int(os.environ["GITHUB_RUN_ID"]))
 
 
-def sign_approved(folder, commit, assets):
+def sign_verified(folder, commit, assets):
     from macos_identity import signing_identity
     from sign_macos import sign
     from scripts.package_release import build_artifact
@@ -186,7 +186,7 @@ def main(mode):
         publish(folder, commit, assets)
     elif mode in {"review", "sign"}:
         if mode == "sign":
-            assets = sign_approved(folder, commit, assets)
+            assets = sign_verified(folder, commit, assets)
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             print("assets=" + json.dumps(assets, sort_keys=True), file=out)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:

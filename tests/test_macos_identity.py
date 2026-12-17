@@ -1,4 +1,4 @@
-"""Signing isolation and approval gates, including negative controls."""
+"""Signing isolation and release checks, including negative controls."""
 from contextlib import nullcontext
 import os
 from pathlib import Path
@@ -53,28 +53,28 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[-2].args[-1], "original.keychain-db")
         self.assertEqual(run.call_args_list[-1].args, ("security", "delete-keychain", path))
 
-    def test_approval_failure_prevents_key_import(self):
+    def test_digest_mismatch_prevents_key_import(self):
         with patch.dict(os.environ, KDA_MACOS_IDENTITY="test", KDA_CERT_SHA256="a" * 64,
                         EXPECTED_ASSETS="wrong"), patch.object(identity, "signing_identity") as key, \
                 self.assertRaisesRegex(ValueError, "changed_after_acceptance"):
-            cloud.sign_approved(Path("dist"), "b" * 40, {})
+            cloud.sign_verified(Path("dist"), "b" * 40, {})
         key.assert_not_called()
 
     def test_signing_can_only_change_macos_archive_and_checksum(self):
         archive = cloud.ARCHIVES[cloud.MACOS]
         assets = {archive: "a", archive + ".sha256": "b", "install.sh": "c"}
         signed = {archive: "x", archive + ".sha256": "y", "install.sh": "c"}
-        def approve(*args):
+        def authorize(*args):
             self.assertNotIn("KDA_MACOS_IDENTITY", os.environ)
-        with patch.object(cloud, "authorize", side_effect=approve), \
+        with patch.object(cloud, "authorize", side_effect=authorize), \
                 patch.object(cloud, "checked_archive", return_value=Path("test")), \
                 patch.object(identity, "signing_identity", return_value=nullcontext("fixture")), \
                 patch("sign_macos.sign") as sign, patch("scripts.package_release.build_artifact"), \
                 patch.object(cloud, "inventory", return_value=signed):
             with patch.dict(os.environ, KDA_MACOS_IDENTITY="test", KDA_CERT_SHA256="a" * 64):
-                self.assertEqual(cloud.sign_approved(Path("dist"), "b" * 40, assets), signed)
+                self.assertEqual(cloud.sign_verified(Path("dist"), "b" * 40, assets), signed)
             self.assertEqual([c.args[0].name for c in sign.call_args_list], ["kda", "kdbx-ai-vault"])
             signed["install.sh"] = "unexpected"
             with patch.dict(os.environ, KDA_MACOS_IDENTITY="test", KDA_CERT_SHA256="a" * 64), \
                     self.assertRaisesRegex(ValueError, "unexpected_signing_changes"):
-                cloud.sign_approved(Path("dist"), "b" * 40, assets)
+                cloud.sign_verified(Path("dist"), "b" * 40, assets)

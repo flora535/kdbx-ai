@@ -15,6 +15,6 @@ QByteArray macGrantAccount(const QString& vault);
 bool loadMacPassword(const QByteArray& account, const QByteArray& policy, QString* password,
                      QString* error, SecKeychainRef keychain = nullptr);
 bool storeMacPassword(const QByteArray& account, const QByteArray& policy, const QString& password,
-                      SecKeychainRef keychain = nullptr, bool refreshAccess = true);
+                      SecKeychainRef keychain = nullptr, bool allowCreate = true);
 QJsonObject changeMacPassword(const QString& vault, SecKeychainRef keychain = nullptr);
 #endif

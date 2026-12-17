@@ -45,12 +45,12 @@ class CloudGateTests(unittest.TestCase):
         self.commit = 'c' * 40
         self.assets = {'install.sh': '9' * 64}
         self.folder = Path('dist')
-        self.review = dict(user={'login': 'flora535'}, environments=[{'name': 'production'}], state='approved')
         self.digest = 'sha256:' + '9' * 64
         self.draft = dict(isDraft=True, body=f'[Release checks]({cloud.BASE}/actions/runs/7)',
                           assets=[dict(name='install.sh', digest=self.digest)])
         self.enterContext(patch.dict(os.environ, GITHUB_REPOSITORY=cloud.REPOSITORY,
             GITHUB_REF='refs/heads/main', GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_ID='7',
+            GITHUB_ACTOR='flora535', GITHUB_TRIGGERING_ACTOR='flora535', KDA_PUBLISH='true',
             EXPECTED_ASSETS=json.dumps(self.assets), BASELINE='v0.1.0'))
         self.enterContext(patch.object(cloud, 'api', side_effect=self.api))
         self.commands = []
@@ -61,8 +61,6 @@ class CloudGateTests(unittest.TestCase):
             return {'sha': self.commit}
         if path == 'releases/latest':
             return dict(tag_name=cloud.TAG if 'edit' in self.commands else 'v0.1.0', draft=False, prerelease=False)
-        if path == 'actions/runs/7/approvals':
-            return [self.review]
         if path.startswith('git/matching-refs/'):
             return []
         if path == 'git/ref/tags/' + cloud.TAG:
@@ -77,13 +75,14 @@ class CloudGateTests(unittest.TestCase):
             return json.dumps(self.draft)
         return ''
 
-    def test_publish_only_after_review_and_exact_digest_match(self):
+    def test_owner_dispatch_publishes_verified_bytes_without_a_second_review(self):
         cloud.publish(self.folder, self.commit, self.assets)
         self.assertEqual(self.commands, ['--method', 'list', 'create', 'view', 'view', 'edit'])
 
-    def test_wrong_reviewer_or_environment_or_rejection_never_creates_tag(self):
-        for changes in [dict(user={'login': 'someone'}), dict(state='rejected'), dict(environments=[])]:
-            with patch.dict(self.review, changes), self.assertRaises(ValueError):
+    def test_rehearsal_or_foreign_dispatch_or_rerun_never_creates_tag(self):
+        for changes in [dict(GITHUB_ACTOR='someone'), dict(GITHUB_TRIGGERING_ACTOR='someone'),
+                        dict(GITHUB_EVENT_NAME='push'), dict(KDA_PUBLISH='false'), dict(KDA_PUBLISH='')]:
+            with self.subTest(changes=changes), patch.dict(os.environ, changes), self.assertRaises(ValueError):
                 cloud.publish(self.folder, self.commit, self.assets)
         self.assertFalse(self.commands)
 

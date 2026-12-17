@@ -61,26 +61,28 @@ public:
 
     OSStatus write(const QByteArray& bytes, SecAccessRef access) const {
         if (!attributes) return errSecNotAvailable;
-        auto query = search();
         auto data = CFDataCreateWithBytesNoCopy(nullptr, reinterpret_cast<const UInt8*>(bytes.constData()),
                                                  bytes.size(), kCFAllocatorNull);
-        auto changes = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
-                                                  &kCFTypeDictionaryValueCallBacks);
-        CFDictionarySetValue(changes, kSecValueData, data);
-        if (access) CFDictionarySetValue(changes, kSecAttrAccess, access);
-        OSStatus status = SecItemUpdate(query, changes);
-        // Password rotation must not recreate a revoked grant.
-        if (status == errSecItemNotFound && access) {
+        OSStatus status;
+        if (access) {
             auto add = CFDictionaryCreateMutableCopy(nullptr, 0, attributes);
             CFDictionarySetValue(add, kSecUseKeychain, keychain);
             CFDictionarySetValue(add, kSecAttrAccess, access);
             CFDictionarySetValue(add, kSecValueData, data);
             status = SecItemAdd(add, nullptr);
             CFRelease(add);
+        } else {
+            // The account already identifies the signer. Replacing the ACL here
+            // invokes SecKeychainItemSetAccess, even on a same-signer refresh.
+            auto query = search();
+            auto changes = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                      &kCFTypeDictionaryValueCallBacks);
+            CFDictionarySetValue(changes, kSecValueData, data);
+            status = SecItemUpdate(query, changes);
+            CFRelease(changes);
+            CFRelease(query);
         }
-        CFRelease(changes);
         CFRelease(data);
-        CFRelease(query);
         return status;
     }
 
@@ -137,10 +139,14 @@ bool loadMacPassword(const QByteArray& account, const QByteArray& policy, QStrin
 }
 
 bool storeMacPassword(const QByteArray& account, const QByteArray& policy, const QString& password,
-                      SecKeychainRef keychain, bool refreshAccess) {
+                      SecKeychainRef keychain, bool allowCreate) {
     if (account.isEmpty() || policy.size() != 64 || password.isEmpty()) return false;
+    if (!macKeychainUnavailable(keychain).isEmpty()) return false;
+    Grant grant(account, keychain);
+    QByteArray existing;
+    const auto found = grant.read(existing);
     SecAccessRef access = nullptr;
-    if (refreshAccess) {
+    if (found == errSecItemNotFound && allowCreate) {
         const auto executable = QFile::encodeName(QCoreApplication::applicationFilePath());
         SecTrustedApplicationRef trusted = nullptr;
         if (SecTrustedApplicationCreateFromPath(executable.constData(), &trusted) != errSecSuccess) return false;
@@ -150,22 +156,31 @@ bool storeMacPassword(const QByteArray& account, const QByteArray& policy, const
         CFRelease(applications);
         CFRelease(trusted);
         if (status != errSecSuccess || !access) return false;
-    }
+    } else if (found != errSecSuccess) return false;
     QByteArray encoded = password.toUtf8();
     QByteArray bytes;
     bytes.reserve(encoded.size() + 65);
     bytes.append(policy).append('\n').append(encoded);
     Botan::secure_scrub_memory(encoded.data(), size_t(encoded.size()));
-    const auto status = Grant(account, keychain).write(bytes, access);
+    // A matching service/account alone is not proof that we created this item.
+    // Re-pairing keeps the password, while rotation keeps the binding.
+    const bool recognized = existing.size() > 65 && existing[64] == '\n'
+        && (existing.startsWith(policy)
+            || (existing.size() == bytes.size()
+                && std::memcmp(existing.constData() + 65, bytes.constData() + 65, size_t(bytes.size() - 65)) == 0));
+    const bool saved = existing == bytes || ((access || recognized) && grant.write(bytes, access) == errSecSuccess);
+    Botan::secure_scrub_memory(existing.data(), size_t(existing.size()));
     Botan::secure_scrub_memory(bytes.data(), size_t(bytes.size()));
     if (access) CFRelease(access);
-    return status == errSecSuccess;
+    return saved;
 }
 
 QJsonObject changeMacPassword(const QString& vault, SecKeychainRef keychain) {
     const auto failure = [](const char* code) {
         return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QString::fromLatin1(code)}};
     };
+    const auto unavailable = macKeychainUnavailable(keychain);
+    if (!unavailable.isEmpty()) return QJsonObject{{"ok", false}, {"error", unavailable}};
     const QByteArray account = macGrantAccount(vault);
     if (account.isEmpty()) return failure("keychain_authorization_required");
     Grant grant(account, keychain);

@@ -115,7 +115,7 @@ class Publisher:
         return refs[MAIN]
 
     def verify_tags(self, refs, *, dry_run=False, verified_tip=None):
-        # Pin newly approved releases locally. A moved or missing pin is fatal.
+        # Pin verified releases locally. A moved or missing pin is fatal.
         receipt = self.control / 'verified-tags.json'
         pinned = json.loads(receipt.read_text()) if receipt.exists() else {}
         approved = {**pinned, **self.config.get('release_tags', {})}
@@ -154,8 +154,9 @@ class Publisher:
                 or run['path'] != '.github/workflows/cloud-release.yml' or run['conclusion'] != 'success'):
             raise Stopped('Mismatched release run.')
         jobs = self.lookup(endpoint + '/jobs')['jobs']
-        if [j['conclusion'] for j in jobs if j['name'] == f'Approve {tag} for production'] != ['success']:
-            raise Stopped('Missing production approval.')
+        for name in (f'Sign {tag} for production', 'signed-accept', 'publish'):
+            if [j['conclusion'] for j in jobs if j['name'] == name] != ['success']:
+                raise Stopped('Incomplete production release.')
 
     def preflight(self, source=None):
         source = source or oid(self.repo, 'HEAD')
