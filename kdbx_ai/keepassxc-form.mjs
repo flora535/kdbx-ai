@@ -666,9 +666,16 @@ export async function interact(step, values) {
   if (candidates.length > 1 || candidates[0]?.ambiguous) return step.discover ? { ambiguous: true } : false;
   const found = candidates[0];
   if (step.discover) return found || false;
+  // Chrome may reorder object keys between script injections. Control order
+  // inside each role still matters, especially for segmented OTP inputs.
   if (!found || found.formIndex !== step.formIndex || found.submitIndex !== step.submitIndex
       || found.standalone !== step.standalone || found.post_url !== step.post_url || found.javascript !== step.javascript
-      || JSON.stringify(found.fields) !== JSON.stringify(step.fields)) return false;
+      || !step.fields || Object.keys(found.fields).length !== Object.keys(step.fields).length
+      || Object.entries(found.fields).some(([role, indices]) => {
+        const expected = step.fields[role];
+        return !Array.isArray(expected) || indices.length !== expected.length
+          || indices.some((index, i) => index !== expected[i]);
+      })) return false;
   const form = forms[step.formIndex];
   const controls = step.standalone ? Array.from(form.querySelectorAll("input,button")).filter(el => !el.form)
     : Array.from(form.elements);

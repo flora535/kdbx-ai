@@ -81,6 +81,20 @@ class FormSmoke(unittest.TestCase):
         self.page.locator("input").first.evaluate("el => el.type = 'text'")
         self.assertFalse(self.interact({"current": "old", "password": "new"}, step))
 
+    def test_chrome_round_trip_preserves_roles_even_if_keys_are_sorted(self):
+        self.open_form(extra_inputs='<input name="otp" autocomplete="one-time-code">',
+                       script="document.querySelector('form').onsubmit = event => event.preventDefault()")
+        step = self.discover(origin="http://fixture.test")
+        self.assertEqual(step["fields"], {"username": [1], "password": [2], "otp": [0]})
+        values = {**VALUES, "otp": "123456"}
+        for changed in ({"username": [1], "password": [2]},
+                        {**step["fields"], "current": [2]},
+                        {**step["fields"], "username": [0], "otp": [1]}):
+            self.assertFalse(self.interact(values, {**step, "fields": changed}))
+            self.assertEqual(self.page.locator("input").evaluate_all("els => els.map(el => el.value)"),
+                             ["", "", ""])
+        self.assertTrue(self.interact(values, json.loads(json.dumps(step, sort_keys=True))))
+
     def test_password_limit_stops_before_username_fill(self):
         self.open_form()
         self.page.locator("#password").evaluate("input => input.maxLength = 8")
